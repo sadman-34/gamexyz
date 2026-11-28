@@ -1,0 +1,1261 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=240, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Go Runner!</title>
+<style>
+  * {
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box;
+    -webkit-tap-highlight-color: transparent;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    background: #000000;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: monospace, sans-serif;
+  }
+  canvas {
+    display: block;
+    width: 240px;
+    height: 320px;
+    background: #0a0f18;
+    image-rendering: pixelated;
+    image-rendering: crisp-edges;
+  }
+</style>
+</head>
+<body>
+<canvas id="c" width="240" height="320"></canvas>
+<script>
+(function() {
+  'use strict';
+
+  var canvas = document.getElementById('c');
+  var ctx = canvas.getContext('2d', { alpha: false });
+
+  var W = 240;
+  var H = 320;
+  var SOFTBAR_H = 20;
+  var PLAY_H = H - SOFTBAR_H; // 300px active screen
+
+  // Perspective Track Constants
+  var HORIZON_Y = 76;
+  var GROUND_Y = 266;
+  var CX = W / 2;
+  var TOP_HALF_W = 28;
+  var BOT_HALF_W = 104;
+
+  // Color Palette (Pre-defined for zero allocation)
+  var COL = {
+    skyTop: '#070b14',
+    skyBot: '#131d33',
+    sun: '#ff5268',
+    sunGlow: '#2b1628',
+    mountain: '#0d1524',
+    road: '#141b29',
+    roadEdge: '#00f0ff',
+    laneDiv: '#283652',
+    playerBody: '#00f0ff',
+    playerCore: '#ffffff',
+    playerAccent: '#ff4d6d',
+    shield: '#38bdf8',
+    obsLow: '#ff4d6d',
+    obsLowHi: '#ff9ebb',
+    obsHigh: '#fbbf24',
+    obsHighHi: '#fef08a',
+    obsFull: '#a855f7',
+    obsFullHi: '#e9d5ff',
+    life: '#ff2a55',
+    mult: '#34d399',
+    slow: '#60a5fa',
+    dash: '#f97316',
+    hudBg: 'rgba(7, 11, 20, 0.82)',
+    softBg: '#05080f',
+    text: '#f8fafc',
+    muted: '#64748b'
+  };
+
+  // Pre-rendered Sky Gradient
+  var skyGrad = ctx.createLinearGradient(0, 0, 0, HORIZON_Y + 10);
+  skyGrad.addColorStop(0, COL.skyTop);
+  skyGrad.addColorStop(1, COL.skyBot);
+
+  // Web Audio Synthesizer (Zero external assets, safe fallback)
+  var audioCtx = null;
+  var muted = false;
+
+  function initAudio() {
+    if (!audioCtx) {
+      var AC = window.AudioContext || window.webkitAudioContext;
+      if (AC) {
+        try { audioCtx = new AC(); } catch (e) {}
+      }
+    }
+    if (audioCtx && audioCtx.state === 'suspended') {
+      try { audioCtx.resume(); } catch (e) {}
+    }
+  }
+
+  function playTone(freq, endFreq, dur, type, vol) {
+    if (muted || !audioCtx) return;
+    try {
+      var t = audioCtx.currentTime;
+      var osc = audioCtx.createOscillator();
+      var gain = audioCtx.createGain();
+      osc.type = type || 'sine';
+      osc.frequency.setValueAtTime(freq, t);
+      if (endFreq && endFreq !== freq) {
+        osc.frequency.exponentialRampToValueAtTime(Math.max(20, endFreq), t + dur);
+      }
+      gain.gain.setValueAtTime(vol || 0.08, t);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + dur);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start(t);
+      osc.stop(t + dur);
+    } catch (e) {}
+  }
+
+  var SFX = {
+    lane: function() { playTone(320, 480, 0.07, 'triangle', 0.07); },
+    jump: function() { playTone(260, 620, 0.14, 'sine', 0.09); },
+    slide: function() { playTone(300, 130, 0.13, 'sawtooth', 0.06); },
+    pickup: function() { playTone(520, 980, 0.15, 'sine', 0.09); },
+    dash: function() { playTone(180, 880, 0.22, 'sawtooth', 0.1); },
+    hit: function() { playTone(150, 45, 0.25, 'square', 0.12); },
+    over: function() { playTone(240, 70, 0.45, 'sawtooth', 0.1); }
+  };
+
+  // Safe LocalStorage
+  var highScore = 0;
+  var isNewBest = false;
+  try {
+    var saved = localStorage.getItem('gorunner_hi_v1');
+    if (saved) highScore = parseInt(saved, 10) || 0;
+  } catch (e) {}
+
+  function saveHighScore(val) {
+    if (val > highScore) {
+      highScore = Math.floor(val);
+      isNewBest = true;
+      try { localStorage.setItem('gorunner_hi_v1', String(highScore)); } catch (e) {}
+    }
+  }
+
+  // Game State
+  var STATE_TITLE = 0;
+  var STATE_PLAY = 1;
+  var STATE_PAUSE = 2;
+  var STATE_OVER = 3;
+  var state = STATE_TITLE;
+
+  // Player & World Variables
+  var player = {
+    lane: 1,          // 0 = Left, 1 = Center, 2 = Right
+    visualLane: 1,    // Smoothly lerped lane [0..2]
+    y: 0,             // Height above ground
+    vy: 0,
+    isJumping: false,
+    slideTimer: 0,
+    squashX: 1,
+    squashY: 1,
+    invulnTimer: 0,
+    hasShield: false,
+    dashCharge: 0,    // 0 to 100
+    dashTimer: 0
+  };
+
+  var lives = 3;
+  var MAX_LIVES = 5;
+  var score = 0;
+  var speed = 0.58;        // Depth units per second (0 = horizon, 1 = player)
+  var baseSpeed = 0.58;
+  var trackScroll = 0;
+  var spawnTimer = 0;
+  var pickupCounter = 0;
+
+  // Active Modifiers
+  var multTimer = 0;
+  var slowTimer = 0;
+
+  // Juice / Feedback
+  var shakeTimer = 0;
+  var hitStopTimer = 0;
+  var flashAlpha = 0;
+  var flashColor = '#ffffff';
+
+  // Object Pools / Lists
+  var obstacles = [];
+  var pickups = [];
+  var particles = [];
+  var popups = [];
+
+  // Projection Helper: z in [0 (horizon) .. 1.15 (past camera)]
+  function project(laneFloat, z) {
+    // Non-linear depth curve for convincing 3D perspective
+    var p = Math.pow(Math.max(0, z), 1.45);
+    var y = HORIZON_Y + p * (GROUND_Y - HORIZON_Y);
+    var halfW = TOP_HALF_W + p * (BOT_HALF_W - TOP_HALF_W);
+    var laneOffset = (laneFloat - 1) * (halfW * 0.66);
+    var x = CX + laneOffset;
+    var scale = 0.16 + p * 0.84;
+    return { x: x, y: y, scale: scale, halfW: halfW };
+  }
+
+  function spawnParticles(x, y, color, count, speedScale) {
+    for (var i = 0; i < count; i++) {
+      if (particles.length > 48) particles.shift();
+      var ang = Math.random() * Math.PI * 2;
+      var spd = (25 + Math.random() * 65) * (speedScale || 1);
+      particles.push({
+        x: x,
+        y: y,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 20,
+        life: 0.25 + Math.random() * 0.25,
+        maxLife: 0.5,
+        size: 2 + Math.random() * 2.5,
+        color: color
+      });
+    }
+  }
+
+  function addPopup(text, x, y, color) {
+    popups.push({
+      text: text,
+      x: x,
+      y: y,
+      life: 0.85,
+      color: color
+    });
+  }
+
+  function resetGame() {
+    lives = 3;
+    score = 0;
+    isNewBest = false;
+    baseSpeed = 0.56;
+    speed = baseSpeed;
+    trackScroll = 0;
+    spawnTimer = 0.8;
+    pickupCounter = 0;
+
+    multTimer = 0;
+    slowTimer = 0;
+    shakeTimer = 0;
+    hitStopTimer = 0;
+    flashAlpha = 0;
+
+    player.lane = 1;
+    player.visualLane = 1;
+    player.y = 0;
+    player.vy = 0;
+    player.isJumping = false;
+    player.slideTimer = 0;
+    player.squashX = 1;
+    player.squashY = 1;
+    player.invulnTimer = 0;
+    player.hasShield = false;
+    player.dashCharge = 40;
+    player.dashTimer = 0;
+
+    obstacles.length = 0;
+    pickups.length = 0;
+    particles.length = 0;
+    popups.length = 0;
+  }
+
+  function startGame() {
+    initAudio();
+    resetGame();
+    state = STATE_PLAY;
+    SFX.pickup();
+  }
+
+  // Player Actions
+  function moveLeft() {
+    if (state !== STATE_PLAY) return;
+    if (player.lane > 0) {
+      player.lane--;
+      player.squashX = 0.78;
+      player.squashY = 1.22;
+      SFX.lane();
+    }
+  }
+
+  function moveRight() {
+    if (state !== STATE_PLAY) return;
+    if (player.lane < 2) {
+      player.lane++;
+      player.squashX = 0.78;
+      player.squashY = 1.22;
+      SFX.lane();
+    }
+  }
+
+  function jump() {
+    if (state !== STATE_PLAY) return;
+    if (!player.isJumping) {
+      player.isJumping = true;
+      player.slideTimer = 0;
+      player.vy = 235;
+      player.squashX = 0.74;
+      player.squashY = 1.32;
+      var pr = project(player.visualLane, 1.0);
+      spawnParticles(pr.x, pr.y, COL.playerBody, 6, 0.7);
+      SFX.jump();
+    }
+  }
+
+  function slide() {
+    if (state !== STATE_PLAY) return;
+    if (player.isJumping) {
+      // Fast-fall slam into slide
+      player.vy = -340;
+    }
+    player.slideTimer = 0.62;
+    player.squashX = 1.35;
+    player.squashY = 0.62;
+    SFX.slide();
+  }
+
+  function triggerDash() {
+    if (state !== STATE_PLAY) return;
+    if (player.dashCharge >= 100 && player.dashTimer <= 0) {
+      player.dashCharge = 0;
+      player.dashTimer = 2.4;
+      player.invulnTimer = Math.max(player.invulnTimer, 2.6);
+      flashColor = COL.dash;
+      flashAlpha = 0.35;
+      shakeTimer = 0.18;
+      var pr = project(player.visualLane, 1.0);
+      spawnParticles(pr.x, pr.y - 12, COL.dash, 14, 1.3);
+      addPopup('HYPER DASH!', CX, 130, COL.dash);
+      SFX.dash();
+    }
+  }
+
+  // Pattern Spawner (Always guarantees at least one passable path)
+  function spawnWave() {
+    var diff = Math.min(1, score / 2800);
+    var patternRoll = Math.random();
+
+    // Types: 'LOW' (jump), 'HIGH' (slide), 'FULL' (lane switch)
+    var types = ['LOW', 'HIGH', 'FULL'];
+    var lanes = [0, 1, 2];
+
+    // Shuffle lanes
+    for (var i = 2; i > 0; i--) {
+      var j = Math.floor(Math.random() * (i + 1));
+      var tmp = lanes[i]; lanes[i] = lanes[j]; lanes[j] = tmp;
+    }
+
+    var obsCount = 1;
+    if (diff > 0.15 && patternRoll > 0.38) obsCount = 2;
+    if (diff > 0.45 && patternRoll > 0.76) obsCount = 3;
+
+    var chosenTypes = [];
+    for (var k = 0; k < obsCount; k++) {
+      var t = types[Math.floor(Math.random() * types.length)];
+      // If 3 lanes are occupied, ensure at least one is LOW or HIGH so it's never impossible
+      if (k === 2 && chosenTypes[0] === 'FULL' && chosenTypes[1] === 'FULL') {
+        t = Math.random() < 0.5 ? 'LOW' : 'HIGH';
+      }
+      chosenTypes.push(t);
+      obstacles.push({
+        lane: lanes[k],
+        z: 0.0,
+        type: t,
+        passed: false
+      });
+    }
+
+    // Spawn Pickups in an open or jumpable lane every 2-3 waves
+    pickupCounter++;
+    if (pickupCounter >= 2 && Math.random() < 0.68) {
+      pickupCounter = 0;
+      var pLane = obsCount < 3 ? lanes[obsCount] : lanes[0];
+      var pZ = obsCount < 3 ? 0.0 : -0.14;
+      var r = Math.random();
+      var pType = '2X';
+      if (r < 0.16) pType = 'LIFE';
+      else if (r < 0.44) pType = 'SHD';
+      else if (r < 0.72) pType = '2X';
+      else pType = 'SLO';
+
+      pickups.push({
+        lane: pLane,
+        z: pZ,
+        type: pType,
+        bob: Math.random() * 6.28
+      });
+    }
+  }
+
+  function applyPickup(p, px, py) {
+    SFX.pickup();
+    player.dashCharge = Math.min(100, player.dashCharge + 22);
+
+    if (p.type === 'LIFE') {
+      if (lives < MAX_LIVES) {
+        lives++;
+        addPopup('+1 LIFE', px, py - 14, COL.life);
+      } else {
+        score += 150;
+        addPopup('+150 PTS', px, py - 14, COL.life);
+      }
+      spawnParticles(px, py, COL.life, 10, 1);
+    } else if (p.type === 'SHD') {
+      player.hasShield = true;
+      addPopup('SHIELD ON', px, py - 14, COL.shield);
+      spawnParticles(px, py, COL.shield, 10, 1);
+    } else if (p.type === '2X') {
+      multTimer = 8.0;
+      addPopup('2X SCORE!', px, py - 14, COL.mult);
+      spawnParticles(px, py, COL.mult, 10, 1);
+    } else if (p.type === 'SLO') {
+      slowTimer = 6.0;
+      addPopup('SLOW-MO', px, py - 14, COL.slow);
+      spawnParticles(px, py, COL.slow, 10, 1);
+    }
+  }
+
+  function handleCollision(obs, px, py) {
+    // Dash blasts right through obstacles for bonus points!
+    if (player.dashTimer > 0) {
+      score += 50;
+      shakeTimer = 0.12;
+      spawnParticles(px, py - 10, COL.dash, 12, 1.2);
+      addPopup('+50 SMASH', px, py - 16, COL.dash);
+      SFX.dash();
+      return;
+    }
+
+    // Shield absorbs impact cleanly
+    if (player.hasShield) {
+      player.hasShield = false;
+      player.invulnTimer = 1.0;
+      shakeTimer = 0.2;
+      hitStopTimer = 0.05;
+      flashColor = COL.shield;
+      flashAlpha = 0.35;
+      spawnParticles(px, py - 10, COL.shield, 14, 1.1);
+      addPopup('SHIELD BLOCK!', px, py - 16, COL.shield);
+      SFX.hit();
+      return;
+    }
+
+    // Standard Hit: Deduct 1 life, grant 1.5s invulnerability
+    lives--;
+    player.invulnTimer = 1.5;
+    shakeTimer = 0.32;
+    hitStopTimer = 0.08;
+    flashColor = COL.obsLow;
+    flashAlpha = 0.45;
+    spawnParticles(px, py - 10, COL.obsLow, 16, 1.2);
+    SFX.hit();
+
+    if (lives <= 0) {
+      lives = 0;
+      saveHighScore(score);
+      state = STATE_OVER;
+      SFX.over();
+    } else {
+      addPopup('-1 HEART', px, py - 18, COL.obsLow);
+    }
+  }
+
+  // Update Loop
+  function update(dt) {
+    if (flashAlpha > 0) {
+      flashAlpha = Math.max(0, flashAlpha - dt * 1.8);
+    }
+    if (shakeTimer > 0) {
+      shakeTimer = Math.max(0, shakeTimer - dt);
+    }
+
+    // Animate background subtly on Title Screen
+    if (state === STATE_TITLE) {
+      trackScroll = (trackScroll + dt * 0.42) % 1;
+      player.visualLane = 1 + Math.sin(performance.now() * 0.0022) * 0.55;
+      return;
+    }
+
+    if (state !== STATE_PLAY) return;
+
+    if (hitStopTimer > 0) {
+      hitStopTimer -= dt;
+      return;
+    }
+
+    // Progression & Speed Modifiers
+    baseSpeed = Math.min(1.38, 0.56 + (score * 0.00016));
+    var speedMult = 1.0;
+    if (slowTimer > 0) {
+      slowTimer = Math.max(0, slowTimer - dt);
+      speedMult = 0.64;
+    }
+    if (player.dashTimer > 0) {
+      player.dashTimer = Math.max(0, player.dashTimer - dt);
+      speedMult = 1.65;
+    }
+    speed = baseSpeed * speedMult;
+
+    // Score & Passive Dash Charge
+    var scoreMult = (multTimer > 0 ? 2 : 1) * (player.dashTimer > 0 ? 2 : 1);
+    if (multTimer > 0) multTimer = Math.max(0, multTimer - dt);
+
+    score += dt * 42 * (speed / 0.56) * scoreMult;
+    if (score > highScore) {
+      highScore = Math.floor(score);
+      isNewBest = true;
+    }
+
+    if (player.dashTimer <= 0 && player.dashCharge < 100) {
+      player.dashCharge = Math.min(100, player.dashCharge + dt * 6.5);
+    }
+
+    // Track Scroll
+    trackScroll = (trackScroll + dt * speed * 2.2) % 1;
+
+    // Smooth Lane Lerping
+    var lerpFactor = 1 - Math.exp(-18 * dt);
+    player.visualLane += (player.lane - player.visualLane) * lerpFactor;
+
+    // Squash & Stretch Recovery
+    player.squashX += (1 - player.squashX) * lerpFactor;
+    player.squashY += (1 - player.squashY) * lerpFactor;
+
+    // Jump Physics
+    if (player.isJumping) {
+      player.y += player.vy * dt;
+      player.vy -= 660 * dt; // Gravity
+      if (player.y <= 0) {
+        player.y = 0;
+        player.vy = 0;
+        player.isJumping = false;
+        player.squashX = 1.28;
+        player.squashY = 0.72;
+        var landPr = project(player.visualLane, 1.0);
+        spawnParticles(landPr.x, landPr.y, COL.playerBody, 5, 0.6);
+      }
+    }
+
+    // Slide Timer
+    if (player.slideTimer > 0) {
+      player.slideTimer = Math.max(0, player.slideTimer - dt);
+      if (player.slideTimer === 0 && !player.isJumping) {
+        player.squashX = 0.85;
+        player.squashY = 1.15;
+      }
+    }
+
+    // Invulnerability Timer
+    if (player.invulnTimer > 0) {
+      player.invulnTimer = Math.max(0, player.invulnTimer - dt);
+    }
+
+    // Trail Particles during Dash or High Speed
+    if (player.dashTimer > 0 && Math.random() < 0.75) {
+      var tp = project(player.visualLane, 1.0);
+      spawnParticles(tp.x, tp.y - 8 - player.y * 0.25, COL.dash, 1, 0.5);
+    }
+
+    // Wave Spawning
+    spawnTimer -= dt * speed;
+    if (spawnTimer <= 0) {
+      spawnWave();
+      // Comfortable spacing at start, tighter as speed rises
+      spawnTimer = Math.max(0.46, 0.88 - (baseSpeed - 0.56) * 0.36);
+    }
+
+    // Update Obstacles & Check Collisions
+    for (var i = obstacles.length - 1; i >= 0; i--) {
+      var obs = obstacles[i];
+      obs.z += dt * speed;
+
+      // Collision Window around z = 1.0
+      if (!obs.passed && obs.z >= 0.93 && obs.z <= 1.06) {
+        if (Math.abs(player.visualLane - obs.lane) < 0.44) {
+          var hit = false;
+          if (obs.type === 'LOW') {
+            // Cleared if jumped high enough
+            if (player.y < 24) hit = true;
+          } else if (obs.type === 'HIGH') {
+            // Cleared if sliding/ducking
+            if (player.slideTimer <= 0) hit = true;
+          } else {
+            // FULL obstacle cannot be jumped or slid under
+            hit = true;
+          }
+
+          if (hit) {
+            obs.passed = true;
+            if (player.invulnTimer <= 0 || player.dashTimer > 0) {
+              var hitPos = project(obs.lane, obs.z);
+              handleCollision(obs, hitPos.x, hitPos.y);
+              obstacles.splice(i, 1);
+              continue;
+            }
+          }
+        }
+      }
+
+      if (obs.z > 1.06 && !obs.passed) {
+        obs.passed = true;
+        score += 10 * scoreMult;
+      }
+
+      if (obs.z > 1.22) {
+        obstacles.splice(i, 1);
+      }
+    }
+
+    // Update Pickups
+    for (var j = pickups.length - 1; j >= 0; j--) {
+      var pk = pickups[j];
+      pk.z += dt * speed;
+      pk.bob += dt * 7;
+
+      if (pk.z >= 0.90 && pk.z <= 1.08) {
+        if (Math.abs(player.visualLane - pk.lane) < 0.52) {
+          var pkPos = project(pk.lane, pk.z);
+          applyPickup(pk, pkPos.x, pkPos.y);
+          pickups.splice(j, 1);
+          continue;
+        }
+      }
+
+      if (pk.z > 1.20) {
+        pickups.splice(j, 1);
+      }
+    }
+
+    // Update Particles
+    for (var pIdx = particles.length - 1; pIdx >= 0; pIdx--) {
+      var pt = particles[pIdx];
+      pt.x += pt.vx * dt;
+      pt.y += pt.vy * dt;
+      pt.vy += 180 * dt;
+      pt.life -= dt;
+      if (pt.life <= 0) particles.splice(pIdx, 1);
+    }
+
+    // Update Floating Popups
+    for (var uIdx = popups.length - 1; uIdx >= 0; uIdx--) {
+      var pop = popups[uIdx];
+      pop.y -= 28 * dt;
+      pop.life -= dt;
+      if (pop.life <= 0) popups.splice(uIdx, 1);
+    }
+  }
+
+  // Rendering Helpers
+  function drawHeart(x, y, filled) {
+    ctx.fillStyle = filled ? COL.life : '#253147';
+    // Crisp pixel/vector heart on 240x320
+    ctx.beginPath();
+    ctx.moveTo(x, y + 3);
+    ctx.bezierCurveTo(x, y, x - 5, y, x - 5, y + 3);
+    ctx.bezierCurveTo(x - 5, y + 6, x, y + 8.5, x, y + 10);
+    ctx.bezierCurveTo(x, y + 8.5, x + 5, y + 6, x + 5, y + 3);
+    ctx.bezierCurveTo(x + 5, y, x, y, x, y + 3);
+    ctx.fill();
+  }
+
+  function drawBackgroundAndTrack() {
+    // Sky
+    ctx.fillStyle = skyGrad;
+    ctx.fillRect(0, 0, W, HORIZON_Y + 4);
+
+    // Synthwave Retro Sun
+    ctx.fillStyle = COL.sunGlow;
+    ctx.beginPath();
+    ctx.arc(CX, HORIZON_Y - 6, 34, Math.PI, 0);
+    ctx.fill();
+
+    ctx.fillStyle = COL.sun;
+    ctx.beginPath();
+    ctx.arc(CX, HORIZON_Y - 4, 24, Math.PI, 0);
+    ctx.fill();
+
+    // Horizon Scanline Cutouts in Sun
+    ctx.fillStyle = COL.skyBot;
+    ctx.fillRect(CX - 26, HORIZON_Y - 12, 52, 2);
+    ctx.fillRect(CX - 26, HORIZON_Y - 7, 52, 2);
+
+    // Stylized Low-Poly Mountains
+    ctx.fillStyle = COL.mountain;
+    ctx.beginPath();
+    ctx.moveTo(0, HORIZON_Y);
+    ctx.lineTo(36, HORIZON_Y - 18);
+    ctx.lineTo(74, HORIZON_Y - 4);
+    ctx.lineTo(120, HORIZON_Y - 22);
+    ctx.lineTo(168, HORIZON_Y - 5);
+    ctx.lineTo(208, HORIZON_Y - 16);
+    ctx.lineTo(240, HORIZON_Y);
+    ctx.closePath();
+    ctx.fill();
+
+    // Ground Plane
+    ctx.fillStyle = '#080d17';
+    ctx.fillRect(0, HORIZON_Y, W, PLAY_H - HORIZON_Y);
+
+    // 3-Lane Trapezoid Road
+    var topL = CX - TOP_HALF_W;
+    var topR = CX + TOP_HALF_W;
+    var botL = CX - BOT_HALF_W - 14;
+    var botR = CX + BOT_HALF_W + 14;
+
+    ctx.fillStyle = COL.road;
+    ctx.beginPath();
+    ctx.moveTo(topL, HORIZON_Y);
+    ctx.lineTo(topR, HORIZON_Y);
+    ctx.lineTo(botR, PLAY_H);
+    ctx.lineTo(botL, PLAY_H);
+    ctx.closePath();
+    ctx.fill();
+
+    // Scrolling Perspective Road Stripes (Speed sensation)
+    var numStripes = 7;
+    for (var s = 0; s < numStripes; s++) {
+      var z1 = ((s + trackScroll) / numStripes);
+      var z2 = z1 + 0.04;
+      if (z2 > 1.15) continue;
+      var p1 = project(1, z1);
+      var p2 = project(1, z2);
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.035)';
+      ctx.beginPath();
+      ctx.moveTo(CX - p1.halfW * 1.1, p1.y);
+      ctx.lineTo(CX + p1.halfW * 1.1, p1.y);
+      ctx.lineTo(CX + p2.halfW * 1.1, p2.y);
+      ctx.lineTo(CX - p2.halfW * 1.1, p2.y);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // Glowing Outer Track Rails
+    ctx.strokeStyle = player.dashTimer > 0 ? COL.dash : COL.roadEdge;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(topL, HORIZON_Y);
+    ctx.lineTo(botL, PLAY_H);
+    ctx.moveTo(topR, HORIZON_Y);
+    ctx.lineTo(botR, PLAY_H);
+    ctx.stroke();
+
+    // Inner Lane Dividers (Separating Left, Center, Right lanes)
+    ctx.strokeStyle = COL.laneDiv;
+    ctx.lineWidth = 1.5;
+    var divOffsets = [-0.33, 0.33];
+    for (var d = 0; d < 2; d++) {
+      var off = divOffsets[d];
+      ctx.beginPath();
+      ctx.moveTo(CX + TOP_HALF_W * off, HORIZON_Y);
+      ctx.lineTo(CX + (BOT_HALF_W + 14) * off, PLAY_H);
+      ctx.stroke();
+    }
+  }
+
+  function drawObstacle(obs) {
+    var pr = project(obs.lane, obs.z);
+    var w = 44 * pr.scale;
+    var x = pr.x - w / 2;
+    var y = pr.y;
+
+    if (obs.type === 'LOW') {
+      // Low Hurdle Barrier (Jump Over)
+      var h = 20 * pr.scale;
+      ctx.fillStyle = COL.obsLow;
+      ctx.fillRect(x, y - h, w, h);
+      ctx.fillStyle = COL.obsLowHi;
+      ctx.fillRect(x, y - h, w, Math.max(2, 4 * pr.scale));
+      // Chevron indicator
+      if (pr.scale > 0.38) {
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(pr.x - w * 0.25, y - h * 0.5, w * 0.5, Math.max(1.5, 2 * pr.scale));
+      }
+    } else if (obs.type === 'HIGH') {
+      // High Overhead Gate/Sign (Slide Under)
+      var totalH = 44 * pr.scale;
+      var beamH = 22 * pr.scale;
+      var postW = Math.max(2, 4 * pr.scale);
+      // Side Support Posts
+      ctx.fillStyle = '#475569';
+      ctx.fillRect(x, y - totalH, postW, totalH);
+      ctx.fillRect(x + w - postW, y - totalH, postW, totalH);
+      // Top Overhead Block
+      ctx.fillStyle = COL.obsHigh;
+      ctx.fillRect(x, y - totalH, w, beamH);
+      ctx.fillStyle = COL.obsHighHi;
+      ctx.fillRect(x, y - totalH + beamH - Math.max(2, 3 * pr.scale), w, Math.max(2, 3 * pr.scale));
+    } else {
+      // Full Monolith Blockade (Switch Lanes)
+      var fh = 46 * pr.scale;
+      ctx.fillStyle = COL.obsFull;
+      ctx.fillRect(x, y - fh, w, fh);
+      ctx.fillStyle = COL.obsFullHi;
+      ctx.fillRect(x + 2 * pr.scale, y - fh + 2 * pr.scale, w - 4 * pr.scale, Math.max(2, 4 * pr.scale));
+      // X-Mark warning
+      if (pr.scale > 0.35) {
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = Math.max(1, 2 * pr.scale);
+        ctx.beginPath();
+        ctx.moveTo(pr.x - w * 0.22, y - fh * 0.68);
+        ctx.lineTo(pr.x + w * 0.22, y - fh * 0.32);
+        ctx.moveTo(pr.x + w * 0.22, y - fh * 0.68);
+        ctx.lineTo(pr.x - w * 0.22, y - fh * 0.32);
+        ctx.stroke();
+      }
+    }
+  }
+
+  function drawPickup(pk) {
+    var pr = project(pk.lane, pk.z);
+    var bobY = Math.sin(pk.bob) * 4 * pr.scale;
+    var r = Math.max(4, 11 * pr.scale);
+    var cy = pr.y - r - 4 * pr.scale + bobY;
+
+    var col = COL.mult;
+    var label = '2X';
+    if (pk.type === 'LIFE') { col = COL.life; label = '+1'; }
+    else if (pk.type === 'SHD') { col = COL.shield; label = 'SH'; }
+    else if (pk.type === 'SLO') { col = COL.slow; label = 'SL'; }
+
+    // Outer Glow Ring
+    ctx.fillStyle = col;
+    ctx.beginPath();
+    ctx.arc(pr.x, cy, r, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Inner Bright Core
+    ctx.fillStyle = '#0a0f18';
+    ctx.beginPath();
+    ctx.arc(pr.x, cy, r * 0.72, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (pr.scale > 0.36) {
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold ' + Math.max(7, Math.round(9 * pr.scale)) + 'px monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(label, pr.x, cy + 0.5);
+    }
+  }
+
+  function drawPlayer() {
+    // Blink during invulnerability frames
+    if (player.invulnTimer > 0 && player.dashTimer <= 0) {
+      if (Math.floor(player.invulnTimer * 16) % 2 === 0) return;
+    }
+
+    var pr = project(player.visualLane, 1.0);
+    var jumpOffset = player.y * 0.34;
+
+    // Ground Shadow (shrinks slightly when jumping)
+    var shadowScale = Math.max(0.45, 1 - (player.y / 140));
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.55)';
+    ctx.beginPath();
+    ctx.ellipse(pr.x, pr.y + 1, 15 * shadowScale, 4.5 * shadowScale, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Runner Dimensions with Squash & Stretch
+    var baseW = 22 * player.squashX;
+    var baseH = (player.slideTimer > 0 ? 15 : 32) * player.squashY;
+    var px = pr.x - baseW / 2;
+    var py = pr.y - baseH - jumpOffset;
+
+    // Running Bob Animation
+    var runBob = (!player.isJumping && player.slideTimer <= 0 && state === STATE_PLAY)
+      ? Math.abs(Math.sin(performance.now() * 0.018)) * 3
+      : 0;
+    py -= runBob;
+
+    // Scarf / Neon Energy Trail
+    ctx.fillStyle = player.dashTimer > 0 ? COL.dash : COL.playerAccent;
+    var scarfWave = Math.sin(performance.now() * 0.02) * 3;
+    ctx.beginPath();
+    ctx.moveTo(pr.x - 4, py + 7);
+    ctx.lineTo(pr.x - 14, py + 11 + scarfWave);
+    ctx.lineTo(pr.x - 11, py + 16 + scarfWave);
+    ctx.lineTo(pr.x - 2, py + 12);
+    ctx.closePath();
+    ctx.fill();
+
+    // Runner Silhouette Body
+    ctx.fillStyle = player.dashTimer > 0 ? COL.dash : COL.playerBody;
+    ctx.fillRect(px, py, baseW, baseH);
+
+    // Crisp Visor / Core Highlight
+    ctx.fillStyle = COL.playerCore;
+    ctx.fillRect(px + 4, py + 4, baseW - 8, Math.max(3, baseH * 0.24));
+
+    // Active Shield Bubble
+    if (player.hasShield) {
+      ctx.strokeStyle = COL.shield;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(pr.x, py + baseH / 2, Math.max(baseW, baseH) * 0.72, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+  }
+
+  function drawHUD() {
+    // Top Translucent HUD Bar (28px)
+    ctx.fillStyle = COL.hudBg;
+    ctx.fillRect(0, 0, W, 28);
+
+    // Lives (Hearts)
+    for (var i = 0; i < Math.max(3, lives); i++) {
+      drawHeart(12 + i * 14, 8, i < lives);
+    }
+
+    // Score & Multiplier
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = COL.text;
+    ctx.font = 'bold 13px monospace';
+    ctx.fillText(Math.floor(score), W - 8, 10);
+
+    var multVal = (multTimer > 0 ? 2 : 1) * (player.dashTimer > 0 ? 2 : 1);
+    ctx.font = 'bold 9px monospace';
+    ctx.fillStyle = multVal > 1 ? COL.mult : COL.muted;
+    ctx.fillText(multVal + 'X  HI:' + highScore, W - 8, 22);
+
+    // Dash Charge Bar (Compact bottom-left of HUD)
+    var barX = 8;
+    var barY = 23;
+    var barW = 48;
+    var barH = 3;
+    ctx.fillStyle = '#1e293b';
+    ctx.fillRect(barX, barY, barW, barH);
+    ctx.fillStyle = player.dashCharge >= 100 ? COL.dash : COL.playerBody;
+    ctx.fillRect(barX, barY, barW * (player.dashCharge / 100), barH);
+
+    if (player.dashCharge >= 100 && state === STATE_PLAY) {
+      ctx.textAlign = 'left';
+      ctx.fillStyle = COL.dash;
+      ctx.font = 'bold 9px monospace';
+      ctx.fillText('[5] DASH READY!', 8, 36);
+    }
+
+    // Active Modifier Timers (Right below HUD)
+    var modY = 36;
+    ctx.textAlign = 'right';
+    ctx.font = 'bold 9px monospace';
+    if (multTimer > 0) {
+      ctx.fillStyle = COL.mult;
+      ctx.fillText('2X: ' + multTimer.toFixed(1) + 's', W - 8, modY);
+      modY += 11;
+    }
+    if (slowTimer > 0) {
+      ctx.fillStyle = COL.slow;
+      ctx.fillText('SLO: ' + slowTimer.toFixed(1) + 's', W - 8, modY);
+      modY += 11;
+    }
+    if (player.dashTimer > 0) {
+      ctx.fillStyle = COL.dash;
+      ctx.fillText('DASH: ' + player.dashTimer.toFixed(1) + 's', W - 8, modY);
+    }
+  }
+
+  function drawTitleOverlay() {
+    ctx.fillStyle = 'rgba(7, 11, 20, 0.55)';
+    ctx.fillRect(0, 0, W, PLAY_H);
+
+    // Title Banner
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    ctx.fillStyle = COL.playerBody;
+    ctx.font = 'bold 26px monospace';
+    ctx.fillText('GO RUNNER!', CX, 56);
+
+    ctx.fillStyle = COL.playerAccent;
+    ctx.fillRect(CX - 54, 72, 108, 3);
+
+    // High Score Badge
+    ctx.fillStyle = COL.text;
+    ctx.font = 'bold 11px monospace';
+    ctx.fillText('BEST SCORE: ' + highScore, CX, 88);
+
+    // Compact Key Legend Card
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
+    ctx.fillRect(22, 106, W - 44, 106);
+    ctx.strokeStyle = '#334155';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(22, 106, W - 44, 106);
+
+    ctx.font = 'bold 10px monospace';
+    ctx.fillStyle = COL.playerBody;
+    ctx.fillText('KEYPAD CONTROLS', CX, 120);
+
+    ctx.fillStyle = COL.text;
+    ctx.font = '10px monospace';
+    ctx.fillText('[4 / 6]  LEFT / RIGHT', CX, 138);
+    ctx.fillText('[2]      JUMP OVER LOW', CX, 154);
+    ctx.fillText('[8]      SLIDE UNDER HIGH', CX, 170);
+    ctx.fillText('[5]      HYPER DASH', CX, 186);
+
+    // Pulsing Start Prompt
+    var pulse = Math.sin(performance.now() * 0.007) > -0.3;
+    if (pulse) {
+      ctx.fillStyle = COL.mult;
+      ctx.font = 'bold 13px monospace';
+      ctx.fillText('PRESS [5] OR [*] TO PLAY', CX, 236);
+    }
+  }
+
+  function drawPauseOverlay() {
+    ctx.fillStyle = 'rgba(7, 11, 20, 0.78)';
+    ctx.fillRect(0, 0, W, PLAY_H);
+
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = COL.playerBody;
+    ctx.font = 'bold 20px monospace';
+    ctx.fillText('PAUSED', CX, 125);
+
+    ctx.fillStyle = COL.text;
+    ctx.font = '11px monospace';
+    ctx.fillText('[5 / *] RESUME', CX, 155);
+    ctx.fillText('[#] QUIT TO TITLE', CX, 175);
+  }
+
+  function drawGameOverOverlay() {
+    ctx.fillStyle = 'rgba(7, 11, 20, 0.82)';
+    ctx.fillRect(0, 0, W, PLAY_H);
+
+    // Card
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(20, 62, W - 40, 176);
+    ctx.strokeStyle = COL.obsLow;
+    ctx.lineWidth = 2;
+    ctx.strokeRect(20, 62, W - 40, 176);
+
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    ctx.fillStyle = COL.obsLow;
+    ctx.font = 'bold 20px monospace';
+    ctx.fillText('GAME OVER', CX, 88);
+
+    if (isNewBest) {
+      ctx.fillStyle = COL.obsHigh;
+      ctx.font = 'bold 11px monospace';
+      ctx.fillText('★ NEW BEST SCORE! ★', CX, 110);
+    }
+
+    ctx.fillStyle = COL.muted;
+    ctx.font = '10px monospace';
+    ctx.fillText('FINAL SCORE', CX, 132);
+
+    ctx.fillStyle = COL.text;
+    ctx.font = 'bold 22px monospace';
+    ctx.fillText(Math.floor(score), CX, 152);
+
+    ctx.fillStyle = COL.playerBody;
+    ctx.font = 'bold 11px monospace';
+    ctx.fillText('BEST: ' + highScore, CX, 176);
+
+    ctx.fillStyle = COL.mult;
+    ctx.font = 'bold 11px monospace';
+    ctx.fillText('[5 / *] RETRY   [#] MENU', CX, 212);
+  }
+
+  function drawSoftKeyBar() {
+    var y = PLAY_H;
+    ctx.fillStyle = COL.softBg;
+    ctx.fillRect(0, y, W, SOFTBAR_H);
+
+    ctx.fillStyle = '#1e293b';
+    ctx.fillRect(0, y, W, 1);
+
+    var lskText = '[*] Play';
+    var rskText = muted ? '[#] Unmute' : '[#] Mute';
+
+    if (state === STATE_PLAY) {
+      lskText = '[*] Pause';
+      rskText = muted ? '[#] Unmute' : '[#] Mute';
+    } else if (state === STATE_PAUSE) {
+      lskText = '[*] Resume';
+      rskText = '[#] Menu';
+    } else if (state === STATE_OVER) {
+      lskText = '[*] Retry';
+      rskText = '[#] Menu';
+    }
+
+    ctx.font = 'bold 10px monospace';
+    ctx.textBaseline = 'middle';
+
+    ctx.textAlign = 'left';
+    ctx.fillStyle = COL.playerBody;
+    ctx.fillText(lskText, 6, y + 10);
+
+    ctx.textAlign = 'right';
+    ctx.fillStyle = '#94a3b8';
+    ctx.fillText(rskText, W - 6, y + 10);
+  }
+
+  // Main Render Pass
+  function render() {
+    ctx.save();
+
+    // Screen Shake Offset
+    if (shakeTimer > 0) {
+      var mag = shakeTimer * 18;
+      ctx.translate((Math.random() - 0.5) * mag, (Math.random() - 0.5) * mag);
+    }
+
+    drawBackgroundAndTrack();
+
+    // Painter's Algorithm: Sort entities back-to-front by z
+    var renderList = [];
+    for (var i = 0; i < obstacles.length; i++) {
+      renderList.push({ z: obstacles[i].z, kind: 0, obj: obstacles[i] });
+    }
+    for (var j = 0; j < pickups.length; j++) {
+      renderList.push({ z: pickups[j].z, kind: 1, obj: pickups[j] });
+    }
+    renderList.sort(function(a, b) { return a.z - b.z; });
+
+    var playerDrawn = false;
+    for (var k = 0; k < renderList.length; k++) {
+      var item = renderList[k];
+      if (!playerDrawn && item.z > 1.0) {
+        drawPlayer();
+        playerDrawn = true;
+      }
+      if (item.kind === 0) drawObstacle(item.obj);
+      else drawPickup(item.obj);
+    }
+    if (!playerDrawn) drawPlayer();
+
+    // Particles
+    for (var p = 0; p < particles.length; p++) {
+      var pt = particles[p];
+      ctx.fillStyle = pt.color;
+      ctx.fillRect(pt.x - pt.size / 2, pt.y - pt.size / 2, pt.size, pt.size);
+    }
+
+    // Popups
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = 'bold 10px monospace';
+    for (var u = 0; u < popups.length; u++) {
+      var pop = popups[u];
+      ctx.fillStyle = pop.color;
+      ctx.fillText(pop.text, pop.x, pop.y);
+    }
+
+    // Hit / Dash Screen Flash
+    if (flashAlpha > 0) {
+      ctx.fillStyle = flashColor;
+      ctx.globalAlpha = flashAlpha;
+      ctx.fillRect(0, 0, W, PLAY_H);
+      ctx.globalAlpha = 1.0;
+    }
+
+    // State UI Overlays
+    if (state === STATE_TITLE) {
+      drawTitleOverlay();
+    } else {
+      drawHUD();
+      if (state === STATE_PAUSE) drawPauseOverlay();
+      else if (state === STATE_OVER) drawGameOverOverlay();
+    }
+
+    ctx.restore();
+
+    // Always render bottom 20px Soft-Key Bar crisp and unshaken
+    drawSoftKeyBar();
+  }
+
+  // Exact Keypad & D-Pad Input Handling
+  window.addEventListener('keydown', function(e) {
+    var k = e.key;
+    var code = e.keyCode || e.which;
+
+    var isLeft  = (k === 'ArrowLeft'  || k === '4' || code === 37 || code === 52);
+    var isRight = (k === 'ArrowRight' || k === '6' || code === 39 || code === 54);
+    var isUp    = (k === 'ArrowUp'    || k === '2' || code === 38 || code === 50);
+    var isDown  = (k === 'ArrowDown'  || k === '8' || code === 40 || code === 56);
+    var isAct   = (k === 'Enter'      || k === '5' || code === 13 || code === 53);
+    var isLSK   = (k === '*'          || (e.shiftKey && code === 56) || code === 106 || code === 42);
+    var isRSK   = (k === '#'          || (e.shiftKey && code === 51) || code === 35);
+
+    if (isLeft || isRight || isUp || isDown || isAct || isLSK || isRSK) {
+      e.preventDefault();
+    }
+
+    initAudio();
+
+    // Left Soft Key (*) -> Select / Confirm / Pause Toggle
+    if (isLSK) {
+      if (state === STATE_TITLE || state === STATE_OVER) {
+        startGame();
+      } else if (state === STATE_PLAY) {
+        state = STATE_PAUSE;
+      } else if (state === STATE_PAUSE) {
+        state = STATE_PLAY;
+      }
+      return;
+    }
+
+    // Right Soft Key (#) -> Mute during Play/Title, Quit to Menu during Pause/Over
+    if (isRSK) {
+      if (state === STATE_PAUSE || state === STATE_OVER) {
+        state = STATE_TITLE;
+      } else {
+        muted = !muted;
+      }
+      return;
+    }
+
+    // Main Action (5 / Enter)
+    if (isAct) {
+      if (state === STATE_TITLE || state === STATE_OVER) {
+        startGame();
+      } else if (state === STATE_PAUSE) {
+        state = STATE_PLAY;
+      } else if (state === STATE_PLAY) {
+        if (player.dashCharge >= 100) {
+          triggerDash();
+        } else {
+          state = STATE_PAUSE;
+        }
+      }
+      return;
+    }
+
+    // Directional Controls
+    if (isLeft)  moveLeft();
+    if (isRight) moveRight();
+    if (isUp)    jump();
+    if (isDown)  slide();
+  }, { passive: false });
+
+  // Main Animation Loop with Delta-Time Clamping
+  var lastTime = performance.now();
+  function loop(now) {
+    var dt = (now - lastTime) / 1000;
+    lastTime = now;
+    if (dt > 0.08) dt = 0.08; // Prevent tunneling on cloud browser frame spikes
+
+    update(dt);
+    render();
+    requestAnimationFrame(loop);
+  }
+
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
