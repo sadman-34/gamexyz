@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=240, height=320, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>GameXYZ!</title>
+<title>GameXYZ</title>
 <style>
   * {
     box-sizing: border-box;
@@ -250,12 +250,44 @@
     return words.join(' ') || filename;
   }
 
+  // Rank bucket: 0 = starts with letter (A-Z), 1 = starts with digit (0-9), 2 = other
+  function getSortGroup(title) {
+    var trimmed = (title || '').trim();
+    if (!trimmed.length) return 2;
+    var first = trimmed.charAt(0);
+    if (/[a-zA-Z]/.test(first)) return 0;
+    if (/[0-9]/.test(first)) return 1;
+    return 2;
+  }
+
+  function compareGames(a, b) {
+    var titleA = (a && a.title) ? a.title : '';
+    var titleB = (b && b.title) ? b.title : '';
+    var groupA = getSortGroup(titleA);
+    var groupB = getSortGroup(titleB);
+
+    if (groupA !== groupB) {
+      return groupA - groupB;
+    }
+
+    var lowerA = titleA.toLowerCase();
+    var lowerB = titleB.toLowerCase();
+    if (lowerA < lowerB) return -1;
+    if (lowerA > lowerB) return 1;
+    return 0;
+  }
+
+  function sortGames(list) {
+    if (!Array.isArray(list)) return [];
+    return list.slice().sort(compareGames);
+  }
+
   function loadCache() {
     try {
       var raw = localStorage.getItem(CACHE_KEY);
       if (!raw) return null;
       var parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? parsed : null;
+      return Array.isArray(parsed) ? sortGames(parsed) : null;
     } catch (e) {
       return null;
     }
@@ -503,11 +535,7 @@
               }
             }
 
-            discovered.sort(function (a, b) {
-              return a.title.localeCompare(b.title);
-            });
-
-            games = discovered;
+            games = sortGames(discovered);
             saveCache(games);
             renderList(games.length ? '' : 'No Games Found');
           }
