@@ -1,0 +1,1748 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=240, height=320, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Hide N Seek</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    background-color: #0b0f19;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: monospace, sans-serif;
+  }
+  canvas {
+    width: 240px;
+    height: 320px;
+    display: block;
+    background: #0b0f19;
+    image-rendering: pixelated;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="game" width="240" height="320"></canvas>
+<script>
+(function () {
+  "use strict";
+
+  // =========================================================================
+  // 1. CANVAS & PERFORMANCE SETUP (240x320 Locked MocorOS / CloudMosa Target)
+  // =========================================================================
+  const W = 240;
+  const H = 320;
+  const HUD_H = 26;
+  const SOFT_H = 22;
+  const VIEW_H = H - HUD_H - SOFT_H; // 272px active playfield height
+
+  const canvas = document.getElementById("game");
+  const ctx = canvas.getContext("2d", { alpha: false });
+
+  // World dimensions: 45 x 38 tiles @ 32px = 1440 x 1216
+  const TILE = 32;
+  const COLS = 45;
+  const ROWS = 38;
+  const WORLD_W = COLS * TILE; // 1440
+  const WORLD_H = ROWS * TILE; // 1216
+
+  // Offscreen cached background canvas for maximum FPS on feature phones
+  const mapCanvas = document.createElement("canvas");
+  mapCanvas.width = WORLD_W;
+  mapCanvas.height = WORLD_H;
+  const mapCtx = mapCanvas.getContext("2d", { alpha: false });
+
+  // =========================================================================
+  // 2. PROCEDURAL WEB AUDIO SYNTHESIZER (Zero External Assets)
+  // =========================================================================
+  let audioCtx = null;
+  let soundOn = true;
+
+  function ensureAudio() {
+    if (!audioCtx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (AC) audioCtx = new AC();
+    }
+    if (audioCtx && audioCtx.state === "suspended") {
+      audioCtx.resume().catch(function () {});
+    }
+  }
+
+  function playTone(freq, dur, type, gainVal, slideFreq) {
+    if (!soundOn) return;
+    try {
+      ensureAudio();
+      if (!audioCtx) return;
+      const now = audioCtx.currentTime;
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = type || "triangle";
+      osc.frequency.setValueAtTime(freq, now);
+      if (slideFreq) {
+        osc.frequency.exponentialRampToValueAtTime(slideFreq, now + dur);
+      }
+      gain.gain.setValueAtTime(gainVal || 0.08, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start(now);
+      osc.stop(now + dur);
+    } catch (e) {}
+  }
+
+  const SFX = {
+    click: function () { playTone(520, 0.045, "square", 0.05); },
+    toggle: function () { playTone(660, 0.06, "triangle", 0.07, 880); },
+    disguise: function () { playTone(340, 0.09, "sine", 0.09, 620); },
+    scan: function () { playTone(280, 0.16, "sawtooth", 0.07, 740); },
+    miss: function () { playTone(180, 0.14, "square", 0.06, 110); },
+    tag: function () {
+      playTone(523, 0.09, "square", 0.09);
+      setTimeout(function () { playTone(784, 0.14, "square", 0.09); }, 70);
+    },
+    swap: function () {
+      playTone(440, 0.08, "sawtooth", 0.1, 880);
+      setTimeout(function () { playTone(660, 0.12, "sawtooth", 0.1, 1180); }, 75);
+    },
+    win: function () {
+      playTone(523, 0.1, "triangle", 0.1);
+      setTimeout(function () { playTone(659, 0.1, "triangle", 0.1); }, 100);
+      setTimeout(function () { playTone(784, 0.22, "triangle", 0.11); }, 200);
+    },
+    lose: function () {
+      playTone(392, 0.13, "sawtooth", 0.08);
+      setTimeout(function () { playTone(311, 0.15, "sawtooth", 0.08); }, 130);
+      setTimeout(function () { playTone(233, 0.26, "sawtooth", 0.09); }, 260);
+    }
+  };
+
+  // =========================================================================
+  // 3. GAME CONFIGURATION & MATCH PRESETS
+  // =========================================================================
+  const DIFFICULTIES = [
+    {
+      name: "Easy",
+      seekerSpeed: 76,
+      hiderSpeed: 72,
+      visionRange: 105,
+      visionAngle: 1.05,
+      scanRange: 38,
+      scanCooldown: 1.35,
+      aiSmartness: 0.45,
+      color: "#34d399"
+    },
+    {
+      name: "Normal",
+      seekerSpeed: 88,
+      hiderSpeed: 74,
+      visionRange: 132,
+      visionAngle: 1.22,
+      scanRange: 34,
+      scanCooldown: 1.15,
+      aiSmartness: 0.72,
+      color: "#38bdf8"
+    },
+    {
+      name: "Hard",
+      seekerSpeed: 100,
+      hiderSpeed: 76,
+      visionRange: 162,
+      visionAngle: 1.38,
+      scanRange: 31,
+      scanCooldown: 0.95,
+      aiSmartness: 0.95,
+      color: "#fb7185"
+    }
+  ];
+
+  const LENGTH_PRESETS = [
+    { label: "3 Min", hideSec: 30, seekSec: 150 },
+    { label: "5 Min", hideSec: 60, seekSec: 240 },
+    { label: "7 Min", hideSec: 90, seekSec: 330 }
+  ];
+
+  const PROP_TYPES = [
+    { id: "crate", name: "CRATE", w: 20, h: 20 },
+    { id: "barrel", name: "BARREL", w: 18, h: 20 },
+    { id: "bush", name: "BUSH", w: 22, h: 18 },
+    { id: "lamp", name: "LAMP", w: 14, h: 24 },
+    { id: "bench", name: "BENCH", w: 24, h: 14 },
+    { id: "rock", name: "ROCK", w: 20, h: 16 }
+  ];
+
+  const settings = {
+    diffIdx: 1,     // Normal
+    lenIdx: 0,      // 3 Min default (quick accessible matches)
+    swapEnabled: true
+  };
+
+  // =========================================================================
+  // 4. MULTI-ZONE WORLD MAP GENERATION & OFFSCREEN TILE CACHING
+  // =========================================================================
+  // Zones:
+  // Top-Left (cols 1..21, rows 1..18): Courtyard Plaza (slate tiles, fountain)
+  // Top-Right (cols 23..43, rows 1..18): Storage Warehouse (concrete & bays)
+  // Bottom-Left (cols 1..21, rows 20..36): Hedge Garden (mossy grass & hedges)
+  // Bottom-Right (cols 23..43, rows 20..36): Stone Ruins (ancient stone halls)
+  // Central Crossroads connects all 4 zones with wide corridors + doorways.
+
+  const grid = new Uint8Array(COLS * ROWS); // 0 = floor, 1 = solid wall
+  let staticProps = []; // { x, y, propIdx }
+
+  function setWall(c, r, val) {
+    if (c >= 0 && c < COLS && r >= 0 && r < ROWS) {
+      grid[r * COLS + c] = val;
+    }
+  }
+
+  function isWallTile(c, r) {
+    if (c < 0 || c >= COLS || r < 0 || r >= ROWS) return true;
+    return grid[r * COLS + c] === 1;
+  }
+
+  function buildWorld() {
+    grid.fill(0);
+    staticProps = [];
+
+    // Outer perimeter walls
+    for (let c = 0; c < COLS; c++) {
+      setWall(c, 0, 1);
+      setWall(c, ROWS - 1, 1);
+    }
+    for (let r = 0; r < ROWS; r++) {
+      setWall(0, r, 1);
+      setWall(COLS - 1, r, 1);
+    }
+
+    // Main divider walls with generous gates/doorways
+    for (let c = 1; c < COLS - 1; c++) {
+      if ((c >= 9 && c <= 12) || (c >= 21 && c <= 23) || (c >= 32 && c <= 35)) continue;
+      setWall(c, 19, 1);
+    }
+    for (let r = 1; r < ROWS - 1; r++) {
+      if ((r >= 8 && r <= 10) || (r >= 18 && r <= 20) || (r >= 27 && r <= 29)) continue;
+      setWall(22, r, 1);
+    }
+
+    // --- ZONE 1: Courtyard Plaza (Top-Left) ---
+    // Central fountain block & colonnade pillars
+    for (let r = 8; r <= 10; r++) {
+      for (let c = 10; c <= 12; c++) setWall(c, r, 1);
+    }
+    const pillars = [[5, 5], [17, 5], [5, 14], [17, 14], [11, 4], [11, 15]];
+    for (let i = 0; i < pillars.length; i++) setWall(pillars[i][0], pillars[i][1], 1);
+
+    // --- ZONE 2: Storage Warehouse (Top-Right) ---
+    // Shelving bays with walking aisles
+    const bays = [
+      [26, 4, 30, 4], [35, 4, 39, 4],
+      [26, 8, 29, 8], [34, 8, 40, 8],
+      [26, 13, 31, 13], [36, 13, 40, 13],
+      [28, 16, 38, 16]
+    ];
+    for (let b = 0; b < bays.length; b++) {
+      for (let c = bays[b][0]; c <= bays[b][2]; c++) {
+        for (let r = bays[b][1]; r <= bays[b][3]; r++) setWall(c, r, 1);
+      }
+    }
+
+    // --- ZONE 3: Hedge Garden (Bottom-Left) ---
+    // Hedge maze segments providing sightline breaks
+    const hedges = [
+      [4, 23, 8, 23], [13, 23, 18, 23],
+      [4, 24, 4, 27], [18, 24, 18, 27],
+      [8, 27, 14, 27], [11, 28, 11, 31],
+      [4, 31, 7, 31], [15, 31, 19, 31],
+      [7, 34, 15, 34]
+    ];
+    for (let h = 0; h < hedges.length; h++) {
+      for (let c = hedges[h][0]; c <= hedges[h][2]; c++) {
+        for (let r = hedges[h][1]; r <= hedges[h][3]; r++) setWall(c, r, 1);
+      }
+    }
+
+    // --- ZONE 4: Stone Ruins (Bottom-Right) ---
+    // Broken chamber walls & alcoves
+    const ruins = [
+      [26, 23, 30, 23], [26, 24, 26, 27],
+      [35, 23, 40, 23], [40, 24, 40, 27],
+      [31, 27, 34, 28],
+      [26, 31, 26, 34], [27, 34, 31, 34],
+      [35, 34, 40, 34], [40, 31, 40, 33]
+    ];
+    for (let u = 0; u < ruins.length; u++) {
+      for (let c = ruins[u][0]; c <= ruins[u][2]; c++) {
+        for (let r = ruins[u][1]; r <= ruins[u][3]; r++) setWall(c, r, 1);
+      }
+    }
+
+    // Render cached map background onto offscreen canvas
+    renderOffscreenMap();
+
+    // Populate natural static decoy props across zones so disguised hiders blend in
+    const zonePropWeights = [
+      [3, 4, 4, 5], // Courtyard: lamp, bench, rock
+      [0, 0, 1, 1], // Warehouse: crate, barrel
+      [2, 2, 4, 5], // Garden: bush, bench, rock
+      [5, 5, 1, 3]  // Ruins: rock, barrel, lamp
+    ];
+
+    for (let i = 0; i < 68; i++) {
+      let tries = 0;
+      while (tries < 25) {
+        tries++;
+        const c = 2 + Math.floor(Math.random() * (COLS - 4));
+        const r = 2 + Math.floor(Math.random() * (ROWS - 4));
+        if (isWallTile(c, r)) continue;
+        // Keep spawn hub (center crossroads) clear
+        if (Math.abs(c - 22) <= 2 && Math.abs(r - 19) <= 2) continue;
+
+        const px = c * TILE + TILE * 0.5 + (Math.random() * 8 - 4);
+        const py = r * TILE + TILE * 0.5 + (Math.random() * 8 - 4);
+
+        let tooClose = false;
+        for (let j = 0; j < staticProps.length; j++) {
+          const dx = staticProps[j].x - px;
+          const dy = staticProps[j].y - py;
+          if (dx * dx + dy * dy < 34 * 34) {
+            tooClose = true;
+            break;
+          }
+        }
+        if (tooClose) continue;
+
+        const zIdx = (r >= 20 ? 2 : 0) + (c >= 23 ? 1 : 0);
+        const weights = zonePropWeights[zIdx];
+        const propIdx = weights[Math.floor(Math.random() * weights.length)];
+        staticProps.push({ x: px, y: py, propIdx: propIdx });
+        break;
+      }
+    }
+  }
+
+  function renderOffscreenMap() {
+    mapCtx.fillStyle = "#0f172a";
+    mapCtx.fillRect(0, 0, WORLD_W, WORLD_H);
+
+    for (let r = 0; r < ROWS; r++) {
+      for (let c = 0; c < COLS; c++) {
+        const x = c * TILE;
+        const y = r * TILE;
+        const wall = grid[r * COLS + c] === 1;
+
+        // Determine zone palette
+        const isBottom = r >= 20;
+        const isRight = c >= 23;
+        const zone = (isBottom ? 2 : 0) + (isRight ? 1 : 0);
+
+        if (!wall) {
+          // Floor tile with subtle checkerboard & zone tint
+          const alt = ((c + r) & 1) === 0;
+          if (zone === 0) {
+            mapCtx.fillStyle = alt ? "#182236" : "#151e30"; // Courtyard slate
+          } else if (zone === 1) {
+            mapCtx.fillStyle = alt ? "#1d2432" : "#19202c"; // Warehouse concrete
+          } else if (zone === 2) {
+            mapCtx.fillStyle = alt ? "#142624" : "#11211f"; // Hedge garden moss
+          } else {
+            mapCtx.fillStyle = alt ? "#1f1e2e" : "#1a1927"; // Stone ruins
+          }
+          mapCtx.fillRect(x, y, TILE, TILE);
+
+          // Subtle floor seam
+          mapCtx.fillStyle = "rgba(255,255,255,0.025)";
+          mapCtx.fillRect(x, y, TILE, 1);
+          mapCtx.fillRect(x, y, 1, TILE);
+        } else {
+          // Wall / Obstacle tile with top bevel for crisp 2.5D depth
+          if (zone === 2 && r > 0 && r < ROWS - 1 && c > 0 && c < COLS - 1 && r !== 19 && c !== 22) {
+            // Hedge wall
+            mapCtx.fillStyle = "#064e3b";
+            mapCtx.fillRect(x, y, TILE, TILE);
+            mapCtx.fillStyle = "#047857";
+            mapCtx.fillRect(x + 2, y + 2, TILE - 4, TILE - 6);
+            mapCtx.fillStyle = "#10b981";
+            mapCtx.fillRect(x + 4, y + 3, TILE - 8, 3);
+          } else {
+            // Architectural stone/steel wall
+            mapCtx.fillStyle = "#090d16";
+            mapCtx.fillRect(x, y, TILE, TILE);
+            mapCtx.fillStyle = "#334155";
+            mapCtx.fillRect(x + 1, y + 1, TILE - 2, TILE - 5);
+            mapCtx.fillStyle = "#475569";
+            mapCtx.fillRect(x + 2, y + 2, TILE - 4, 4);
+          }
+        }
+      }
+    }
+
+    // Subtle zone watermark lines at crossroads
+    mapCtx.strokeStyle = "rgba(56, 189, 248, 0.12)";
+    mapCtx.lineWidth = 2;
+    mapCtx.strokeRect(20 * TILE, 17 * TILE, 5 * TILE, 5 * TILE);
+  }
+
+  // =========================================================================
+  // 5. PROP & CHARACTER VECTOR/PIXEL SPRITE RENDERERS
+  // =========================================================================
+  function drawProp(c2d, propIdx, x, y, swayX, isHighlighted, badgeColor) {
+    const sx = Math.round(x + (swayX || 0));
+    const sy = Math.round(y);
+
+    // Ground shadow
+    c2d.fillStyle = "rgba(0,0,0,0.38)";
+    c2d.fillRect(sx - 9, sy + 5, 18, 5);
+
+    if (isHighlighted) {
+      c2d.strokeStyle = badgeColor || "#38bdf8";
+      c2d.lineWidth = 1.5;
+      c2d.strokeRect(sx - 12, sy - 13, 24, 23);
+    }
+
+    switch (propIdx) {
+      case 0: // CRATE
+        c2d.fillStyle = "#92400e";
+        c2d.fillRect(sx - 9, sy - 10, 18, 18);
+        c2d.fillStyle = "#b45309";
+        c2d.fillRect(sx - 8, sy - 9, 16, 15);
+        c2d.fillStyle = "#d97706";
+        c2d.fillRect(sx - 6, sy - 7, 12, 2);
+        c2d.fillRect(sx - 6, sy + 2, 12, 2);
+        c2d.fillRect(sx - 6, sy - 7, 2, 11);
+        c2d.fillRect(sx + 4, sy - 7, 2, 11);
+        break;
+
+      case 1: // BARREL
+        c2d.fillStyle = "#7f1d1d";
+        c2d.fillRect(sx - 7, sy - 10, 14, 18);
+        c2d.fillStyle = "#b91c1c";
+        c2d.fillRect(sx - 6, sy - 9, 12, 16);
+        c2d.fillStyle = "#94a3b8";
+        c2d.fillRect(sx - 7, sy - 6, 14, 2);
+        c2d.fillRect(sx - 7, sy + 2, 14, 2);
+        break;
+
+      case 2: // BUSH
+        c2d.fillStyle = "#065f46";
+        c2d.fillRect(sx - 10, sy - 7, 20, 14);
+        c2d.fillStyle = "#059669";
+        c2d.fillRect(sx - 8, sy - 9, 16, 13);
+        c2d.fillStyle = "#34d399";
+        c2d.fillRect(sx - 5, sy - 7, 4, 3);
+        c2d.fillRect(sx + 2, sy - 5, 4, 3);
+        break;
+
+      case 3: // STREET LAMP
+        c2d.fillStyle = "#475569";
+        c2d.fillRect(sx - 2, sy - 12, 4, 20);
+        c2d.fillRect(sx - 5, sy + 6, 10, 3);
+        c2d.fillStyle = "#fef08a";
+        c2d.fillRect(sx - 4, sy - 16, 8, 5);
+        c2d.fillStyle = "rgba(254, 240, 138, 0.22)";
+        c2d.fillRect(sx - 8, sy - 18, 16, 9);
+        break;
+
+      case 4: // WOODEN BENCH
+        c2d.fillStyle = "#334155";
+        c2d.fillRect(sx - 10, sy + 2, 3, 6);
+        c2d.fillRect(sx + 7, sy + 2, 3, 6);
+        c2d.fillStyle = "#b45309";
+        c2d.fillRect(sx - 12, sy - 5, 24, 4);
+        c2d.fillStyle = "#d97706";
+        c2d.fillRect(sx - 12, sy - 1, 24, 3);
+        break;
+
+      case 5: // MOSSY ROCK
+        c2d.fillStyle = "#475569";
+        c2d.fillRect(sx - 9, sy - 6, 18, 13);
+        c2d.fillStyle = "#64748b";
+        c2d.fillRect(sx - 7, sy - 8, 14, 11);
+        c2d.fillStyle = "#10b981";
+        c2d.fillRect(sx - 5, sy - 8, 7, 3);
+        break;
+    }
+  }
+
+  function drawCharacter(c2d, ent, time) {
+    const x = Math.round(ent.x);
+    const y = Math.round(ent.y);
+
+    // If Hider and actively disguised
+    if (ent.role === "HIDER" && ent.disguised) {
+      const sway = ent.moving ? Math.sin(time * 18) * 1.3 : 0;
+      drawProp(
+        c2d,
+        ent.propIdx,
+        x,
+        y,
+        sway,
+        ent.isPlayer,
+        ent.isPlayer ? "#34d399" : null
+      );
+      if (ent.isPlayer) {
+        // Subtle "YOU" marker dot above player prop
+        c2d.fillStyle = "#34d399";
+        c2d.fillRect(x - 2, y - 18, 4, 3);
+      }
+      return;
+    }
+
+    // Humanoid avatar (Seeker or Undisguised Hider)
+    const isSeeker = ent.role === "SEEKER";
+    const bob = ent.moving ? Math.abs(Math.sin(time * 14)) * 2 : 0;
+
+    // Shadow
+    c2d.fillStyle = "rgba(0,0,0,0.42)";
+    c2d.fillRect(x - 7, y + 6, 14, 4);
+
+    // Body cloak/suit
+    c2d.fillStyle = isSeeker ? "#e11d48" : "#0284c7";
+    c2d.fillRect(x - 6, y - 5 - bob, 12, 12);
+
+    // Head
+    c2d.fillStyle = "#fde68a";
+    c2d.fillRect(x - 5, y - 12 - bob, 10, 8);
+
+    // Visor / Cap
+    c2d.fillStyle = isSeeker ? "#fbbf24" : "#38bdf8";
+    c2d.fillRect(x - 5, y - 13 - bob, 10, 3);
+
+    // Facing eyes
+    const ex = Math.round(Math.cos(ent.angle) * 2.5);
+    const ey = Math.round(Math.sin(ent.angle) * 1.5);
+    c2d.fillStyle = "#0f172a";
+    c2d.fillRect(x - 2 + ex, y - 9 - bob + ey, 2, 2);
+    c2d.fillRect(x + 2 + ex, y - 9 - bob + ey, 2, 2);
+
+    // Player indicator ring
+    if (ent.isPlayer) {
+      c2d.strokeStyle = isSeeker ? "#fbbf24" : "#38bdf8";
+      c2d.lineWidth = 1.5;
+      c2d.strokeRect(x - 9, y - 16, 18, 25);
+    }
+
+    // Stun stars if stunned
+    if (ent.stunTimer > 0) {
+      c2d.fillStyle = "#fbbf24";
+      const ox = Math.cos(time * 10) * 7;
+      c2d.fillRect(x + ox - 1, y - 18, 3, 3);
+      c2d.fillRect(x - ox - 1, y - 18, 3, 3);
+    }
+  }
+
+  // =========================================================================
+  // 6. COLLISION & LINE-OF-SIGHT HELPERS
+  // =========================================================================
+  function collidesWithWorld(x, y, radius) {
+    const minC = Math.floor((x - radius) / TILE);
+    const maxC = Math.floor((x + radius) / TILE);
+    const minR = Math.floor((y - radius) / TILE);
+    const maxR = Math.floor((y + radius) / TILE);
+    for (let r = minR; r <= maxR; r++) {
+      for (let c = minC; c <= maxC; c++) {
+        if (isWallTile(c, r)) return true;
+      }
+    }
+    return false;
+  }
+
+  function moveEntity(ent, vx, vy, dt) {
+    const r = 8;
+    const nx = ent.x + vx * dt;
+    const ny = ent.y + vy * dt;
+    if (!collidesWithWorld(nx, ent.y, r)) {
+      ent.x = nx;
+    }
+    if (!collidesWithWorld(ent.x, ny, r)) {
+      ent.y = ny;
+    }
+  }
+
+  function hasLineOfSight(x1, y1, x2, y2) {
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const dist = Math.hypot(dx, dy);
+    const steps = Math.ceil(dist / 12);
+    for (let i = 1; i < steps; i++) {
+      const t = i / steps;
+      const cx = Math.floor((x1 + dx * t) / TILE);
+      const cy = Math.floor((y1 + dy * t) / TILE);
+      if (isWallTile(cx, cy)) return false;
+    }
+    return true;
+  }
+
+  // =========================================================================
+  // 7. MATCH STATE, ENTITIES (9 HIDERS + 1 SEEKER) & EFFECTS
+  // =========================================================================
+  const STATE = {
+    SETUP: 0,
+    ROLE_REVEAL: 1,
+    PLAYING: 2,
+    PAUSED: 3,
+    GAMEOVER: 4
+  };
+
+  let gameState = STATE.SETUP;
+  let setupCursor = 0; // 0: Difficulty, 1: Length, 2: Swap Toggle, 3: Start
+  let mapZoomFull = false; // toggled via RSK (#) during play
+
+  let phase = "HIDE"; // "HIDE" or "SEEK"
+  let phaseTimer = 30;
+  let revealTimer = 0;
+  let totalTime = 0;
+  let entities = []; // 10 total: 9 Hiders + 1 Seeker
+  let pulses = [];   // Visual scan/tag/swap rings
+  let particles = []; // Dust puffs & confetti sparks
+  let toastText = "";
+  let toastTimer = 0;
+  let toastColor = "#38bdf8";
+
+  let matchResult = {
+    winner: "HIDERS", // "HIDERS" or "SEEKER"
+    reason: "",
+    playerWon: true,
+    swapsCount: 0,
+    caughtCount: 0
+  };
+
+  const cam = { x: 0, y: 0 };
+
+  function showToast(msg, color, dur) {
+    toastText = msg;
+    toastColor = color || "#38bdf8";
+    toastTimer = dur || 1.8;
+  }
+
+  function findOpenSpot(zoneHint) {
+    for (let tries = 0; tries < 60; tries++) {
+      let cMin = 2, cMax = COLS - 3, rMin = 2, rMax = ROWS - 3;
+      if (zoneHint === 0) { cMax = 20; rMax = 17; }
+      else if (zoneHint === 1) { cMin = 24; rMax = 17; }
+      else if (zoneHint === 2) { cMax = 20; rMin = 21; }
+      else if (zoneHint === 3) { cMin = 24; rMin = 21; }
+
+      const c = cMin + Math.floor(Math.random() * (cMax - cMin + 1));
+      const r = rMin + Math.floor(Math.random() * (rMax - rMin + 1));
+      if (!isWallTile(c, r)) {
+        return { x: c * TILE + TILE * 0.5, y: r * TILE + TILE * 0.5 };
+      }
+    }
+    return { x: 22 * TILE + 16, y: 19 * TILE + 16 };
+  }
+
+  function startMatch() {
+    buildWorld();
+    entities = [];
+    pulses = [];
+    particles = [];
+    mapZoomFull = false;
+
+    const lenPreset = LENGTH_PRESETS[settings.lenIdx];
+    phase = "HIDE";
+    phaseTimer = lenPreset.hideSec;
+    revealTimer = 1.6;
+    matchResult.swapsCount = 0;
+    matchResult.caughtCount = 0;
+
+    // Pure 50/50 random role assignment for human player
+    const playerIsHider = Math.random() < 0.5;
+    const seekerIndex = playerIsHider ? (1 + Math.floor(Math.random() * 9)) : 0;
+
+    for (let i = 0; i < 10; i++) {
+      const isPlayer = (i === 0);
+      const isSeeker = (i === seekerIndex);
+      const spot = isSeeker
+        ? { x: 22 * TILE + 16, y: 19 * TILE + 16 } // Seeker starts at central hub
+        : findOpenSpot(i % 4);
+
+      entities.push({
+        id: i,
+        name: isPlayer ? "YOU" : ("BOT " + i),
+        isPlayer: isPlayer,
+        role: isSeeker ? "SEEKER" : "HIDER",
+        alive: true,
+        x: spot.x,
+        y: spot.y,
+        angle: Math.random() * Math.PI * 2,
+        moving: false,
+        disguised: !isSeeker,
+        propIdx: Math.floor(Math.random() * PROP_TYPES.length),
+        scanCooldown: 0,
+        stunTimer: 0,
+        ambushCooldown: 0,
+        aiTargetX: spot.x,
+        aiTargetY: spot.y,
+        aiTimer: 0.4 + Math.random() * 1.5,
+        aiFreezeTimer: 0,
+        spottedTimer: 0
+      });
+    }
+
+    const player = getPlayer();
+    cam.x = player.x - W * 0.5;
+    cam.y = player.y - VIEW_H * 0.5;
+
+    gameState = STATE.ROLE_REVEAL;
+    SFX.toggle();
+  }
+
+  function getPlayer() {
+    for (let i = 0; i < entities.length; i++) {
+      if (entities[i].isPlayer) return entities[i];
+    }
+    return entities[0];
+  }
+
+  function getSeeker() {
+    for (let i = 0; i < entities.length; i++) {
+      if (entities[i].role === "SEEKER" && entities[i].alive) return entities[i];
+    }
+    return null;
+  }
+
+  function countAliveHiders() {
+    let count = 0;
+    for (let i = 0; i < entities.length; i++) {
+      if (entities[i].role === "HIDER" && entities[i].alive) count++;
+    }
+    return count;
+  }
+
+  // =========================================================================
+  // 8. CORE ACTIONS: DISGUISE, SEEKER SCAN/TAG, & HIDER-SEEKER SWAP
+  // =========================================================================
+  function spawnPulse(x, y, maxR, color) {
+    pulses.push({ x: x, y: y, r: 4, maxR: maxR, color: color, alpha: 0.95 });
+  }
+
+  function spawnDust(x, y, color, count) {
+    for (let i = 0; i < count; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const spd = 12 + Math.random() * 28;
+      particles.push({
+        x: x,
+        y: y,
+        vx: Math.cos(a) * spd,
+        vy: Math.sin(a) * spd,
+        life: 0.35 + Math.random() * 0.25,
+        color: color
+      });
+    }
+  }
+
+  function performSwap(hider, seeker) {
+    // Dynamic mid-match role swap!
+    hider.role = "SEEKER";
+    hider.disguised = false;
+    hider.stunTimer = 1.2; // Brief orientation pause so swap feels fair
+    hider.scanCooldown = 0.6;
+
+    seeker.role = "HIDER";
+    seeker.disguised = true;
+    seeker.propIdx = Math.floor(Math.random() * PROP_TYPES.length);
+    seeker.stunTimer = 0;
+    seeker.ambushCooldown = 4.0;
+
+    matchResult.swapsCount++;
+    spawnPulse(hider.x, hider.y, 48, "#fbbf24");
+    spawnDust(hider.x, hider.y, "#fbbf24", 12);
+    SFX.swap();
+
+    if (hider.isPlayer) {
+      showToast("ROLE SWAP! YOU ARE SEEKER!", "#fbbf24", 2.4);
+    } else if (seeker.isPlayer) {
+      showToast("AMBUSHED! YOU ARE HIDER!", "#34d399", 2.4);
+    } else {
+      showToast("ROLE SWAP OCCURRED!", "#fbbf24", 1.8);
+    }
+  }
+
+  function triggerSeekerAction(seeker) {
+    if (phase === "HIDE") {
+      if (seeker.isPlayer) showToast("WAIT FOR SEEK PHASE!", "#fbbf24", 1.1);
+      return;
+    }
+    if (seeker.stunTimer > 0 || seeker.scanCooldown > 0) return;
+
+    const diff = DIFFICULTIES[settings.diffIdx];
+    seeker.scanCooldown = diff.scanCooldown;
+    spawnPulse(seeker.x, seeker.y, diff.scanRange, "#fb7185");
+    SFX.scan();
+
+    // Check if any alive Hider is within scanRange
+    let caughtAny = false;
+    for (let i = 0; i < entities.length; i++) {
+      const target = entities[i];
+      if (target.role !== "HIDER" || !target.alive) continue;
+      const dist = Math.hypot(target.x - seeker.x, target.y - seeker.y);
+      if (dist <= diff.scanRange + 6 && hasLineOfSight(seeker.x, seeker.y, target.x, target.y)) {
+        target.alive = false;
+        caughtAny = true;
+        matchResult.caughtCount++;
+        spawnDust(target.x, target.y, "#fb7185", 14);
+        SFX.tag();
+
+        if (target.isPlayer) {
+          showToast("YOU WERE CAUGHT!", "#fb7185", 2.2);
+        } else if (seeker.isPlayer) {
+          showToast("CAUGHT " + target.name + "!", "#34d399", 1.6);
+        } else {
+          showToast(target.name + " CAUGHT!", "#fb7185", 1.3);
+        }
+        break; // Tag one hider per scan pulse
+      }
+    }
+
+    if (!caughtAny) {
+      // Check if seeker scanned a static decoy prop -> brief false-tag penalty
+      let hitDecoy = false;
+      for (let p = 0; p < staticProps.length; p++) {
+        const dist = Math.hypot(staticProps[p].x - seeker.x, staticProps[p].y - seeker.y);
+        if (dist <= diff.scanRange) {
+          hitDecoy = true;
+          break;
+        }
+      }
+      if (hitDecoy) {
+        seeker.stunTimer = 0.55;
+        SFX.miss();
+        if (seeker.isPlayer) showToast("DECOY PROP! (-0.5s)", "#94a3b8", 0.9);
+      }
+    }
+
+    // Check if all hiders are caught
+    if (countAliveHiders() === 0) {
+      endMatch("SEEKER", "All 9 Hiders Caught!");
+    }
+  }
+
+  function triggerHiderAction(hider) {
+    if (!hider.alive) return;
+    const seeker = getSeeker();
+
+    // If Hider-Seeker Swap is ON and during Seek phase, check reverse-tag ambush!
+    if (settings.swapEnabled && phase === "SEEK" && seeker && hider.ambushCooldown <= 0) {
+      const dist = Math.hypot(seeker.x - hider.x, seeker.y - hider.y);
+      if (dist <= 28 && hasLineOfSight(hider.x, hider.y, seeker.x, seeker.y)) {
+        performSwap(hider, seeker);
+        return;
+      }
+    }
+
+    // Otherwise cycle disguise prop!
+    hider.disguised = true;
+    hider.propIdx = (hider.propIdx + 1) % PROP_TYPES.length;
+    spawnDust(hider.x, hider.y, "#38bdf8", 5);
+    if (hider.isPlayer) {
+      SFX.disguise();
+      showToast("DISGUISE: " + PROP_TYPES[hider.propIdx].name, "#38bdf8", 1.0);
+    }
+  }
+
+  function endMatch(winner, reason) {
+    gameState = STATE.GAMEOVER;
+    const player = getPlayer();
+    const playerWon = (winner === "HIDERS" && player.role === "HIDER") ||
+                      (winner === "SEEKER" && player.role === "SEEKER");
+    matchResult.winner = winner;
+    matchResult.reason = reason;
+    matchResult.playerWon = playerWon;
+    if (playerWon) SFX.win();
+    else SFX.lose();
+  }
+
+  // =========================================================================
+  // 9. INPUT HANDLING (T9 KEYPAD, SOFTKEYS, & POINTER/TOUCH HITBOXES)
+  // =========================================================================
+  const keys = { up: false, down: false, left: false, right: false };
+
+  function handleActionKey() {
+    ensureAudio();
+    if (gameState === STATE.SETUP) {
+      if (setupCursor === 0) {
+        settings.diffIdx = (settings.diffIdx + 1) % DIFFICULTIES.length;
+        SFX.toggle();
+      } else if (setupCursor === 1) {
+        settings.lenIdx = (settings.lenIdx + 1) % LENGTH_PRESETS.length;
+        SFX.toggle();
+      } else if (setupCursor === 2) {
+        settings.swapEnabled = !settings.swapEnabled;
+        SFX.toggle();
+      } else if (setupCursor === 3) {
+        startMatch();
+      }
+      return;
+    }
+
+    if (gameState === STATE.ROLE_REVEAL) {
+      revealTimer = 0;
+      gameState = STATE.PLAYING;
+      return;
+    }
+
+    if (gameState === STATE.PAUSED) {
+      gameState = STATE.PLAYING;
+      SFX.click();
+      return;
+    }
+
+    if (gameState === STATE.GAMEOVER) {
+      startMatch();
+      return;
+    }
+
+    if (gameState === STATE.PLAYING) {
+      const player = getPlayer();
+      if (player.role === "SEEKER") triggerSeekerAction(player);
+      else triggerHiderAction(player);
+    }
+  }
+
+  function handleLSK() {
+    // Left Softkey (*)
+    ensureAudio();
+    SFX.click();
+    if (gameState === STATE.SETUP) {
+      startMatch();
+    } else if (gameState === STATE.PLAYING) {
+      gameState = STATE.PAUSED;
+    } else if (gameState === STATE.PAUSED) {
+      gameState = STATE.PLAYING;
+    } else if (gameState === STATE.GAMEOVER) {
+      startMatch();
+    }
+  }
+
+  function handleRSK() {
+    // Right Softkey (#)
+    ensureAudio();
+    SFX.click();
+    if (gameState === STATE.SETUP) {
+      soundOn = !soundOn;
+      if (soundOn) SFX.toggle();
+    } else if (gameState === STATE.PLAYING) {
+      mapZoomFull = !mapZoomFull;
+    } else if (gameState === STATE.PAUSED) {
+      gameState = STATE.SETUP;
+    } else if (gameState === STATE.GAMEOVER) {
+      gameState = STATE.SETUP;
+    }
+  }
+
+  function handleNav(dir) {
+    ensureAudio();
+    if (gameState === STATE.SETUP) {
+      SFX.click();
+      if (dir === "up") setupCursor = (setupCursor + 3) % 4;
+      else if (dir === "down") setupCursor = (setupCursor + 1) % 4;
+      else if (dir === "left") {
+        if (setupCursor === 0) settings.diffIdx = (settings.diffIdx + 2) % DIFFICULTIES.length;
+        else if (setupCursor === 1) settings.lenIdx = (settings.lenIdx + 2) % LENGTH_PRESETS.length;
+        else if (setupCursor === 2) settings.swapEnabled = !settings.swapEnabled;
+      } else if (dir === "right") {
+        if (setupCursor === 0) settings.diffIdx = (settings.diffIdx + 1) % DIFFICULTIES.length;
+        else if (setupCursor === 1) settings.lenIdx = (settings.lenIdx + 1) % LENGTH_PRESETS.length;
+        else if (setupCursor === 2) settings.swapEnabled = !settings.swapEnabled;
+      }
+    }
+  }
+
+  window.addEventListener("keydown", function (e) {
+    const k = e.key;
+    if (k === "ArrowUp" || k === "2") {
+      e.preventDefault();
+      if (!keys.up) handleNav("up");
+      keys.up = true;
+    } else if (k === "ArrowDown" || k === "8") {
+      e.preventDefault();
+      if (!keys.down) handleNav("down");
+      keys.down = true;
+    } else if (k === "ArrowLeft" || k === "4") {
+      e.preventDefault();
+      if (!keys.left) handleNav("left");
+      keys.left = true;
+    } else if (k === "ArrowRight" || k === "6") {
+      e.preventDefault();
+      if (!keys.right) handleNav("right");
+      keys.right = true;
+    } else if (k === "5" || k === "Enter" || k === " ") {
+      e.preventDefault();
+      handleActionKey();
+    } else if (k === "*" || k === "q" || k === "Q" || k === "[" || k === "F1") {
+      e.preventDefault();
+      handleLSK();
+    } else if (k === "#" || k === "e" || k === "E" || k === "]" || k === "F2" || k === "Escape") {
+      e.preventDefault();
+      handleRSK();
+    }
+  });
+
+  window.addEventListener("keyup", function (e) {
+    const k = e.key;
+    if (k === "ArrowUp" || k === "2") keys.up = false;
+    else if (k === "ArrowDown" || k === "8") keys.down = false;
+    else if (k === "ArrowLeft" || k === "4") keys.left = false;
+    else if (k === "ArrowRight" || k === "6") keys.right = false;
+  });
+
+  // Pointer / Touch support for softkeys, setup options, and virtual D-pad testing
+  canvas.addEventListener("pointerdown", function (e) {
+    e.preventDefault();
+    const rect = canvas.getBoundingClientRect();
+    const px = ((e.clientX - rect.left) / rect.width) * W;
+    const py = ((e.clientY - rect.top) / rect.height) * H;
+
+    // Bottom softkey bar hitboxes
+    if (py >= H - SOFT_H) {
+      if (px < 85) handleLSK();
+      else if (px > W - 85) handleRSK();
+      else handleActionKey();
+      return;
+    }
+
+    if (gameState === STATE.SETUP) {
+      // Check setup row hits
+      if (py >= 72 && py < 114) { setupCursor = 0; handleNav("right"); }
+      else if (py >= 118 && py < 160) { setupCursor = 1; handleNav("right"); }
+      else if (py >= 164 && py < 206) { setupCursor = 2; handleNav("right"); }
+      else if (py >= 216 && py < 256) { setupCursor = 3; handleActionKey(); }
+      return;
+    }
+
+    if (gameState !== STATE.PLAYING) {
+      handleActionKey();
+      return;
+    }
+
+    // In-game directional tap zones relative to screen center
+    const cx = W * 0.5;
+    const cy = HUD_H + VIEW_H * 0.5;
+    const dx = px - cx;
+    const dy = py - cy;
+    if (Math.hypot(dx, dy) < 34) {
+      handleActionKey();
+    } else if (Math.abs(dx) > Math.abs(dy)) {
+      if (dx < 0) keys.left = true;
+      else keys.right = true;
+    } else {
+      if (dy < 0) keys.up = true;
+      else keys.down = true;
+    }
+  });
+
+  window.addEventListener("pointerup", function () {
+    keys.up = keys.down = keys.left = keys.right = false;
+  });
+
+  // =========================================================================
+  // 10. AI LOGIC & SIMULATION UPDATE LOOP
+  // =========================================================================
+  function updateAI(ent, dt) {
+    const diff = DIFFICULTIES[settings.diffIdx];
+    const seeker = getSeeker();
+
+    if (ent.stunTimer > 0) {
+      ent.moving = false;
+      return;
+    }
+
+    if (ent.role === "HIDER") {
+      // Hiders move and disguise during HIDE, and hide/sneak during SEEK
+      const distToSeeker = seeker ? Math.hypot(seeker.x - ent.x, seeker.y - ent.y) : 999;
+
+      // Opportunistic Reverse-Tag Ambush if Swap is ON!
+      if (settings.swapEnabled && phase === "SEEK" && seeker && ent.ambushCooldown <= 0) {
+        if (distToSeeker <= 25 && hasLineOfSight(ent.x, ent.y, seeker.x, seeker.y)) {
+          performSwap(ent, seeker);
+          return;
+        }
+      }
+
+      // If Seeker is nearby during SEEK phase, freeze still to blend in as a prop!
+      if (phase === "SEEK" && distToSeeker < 135 && hasLineOfSight(ent.x, ent.y, seeker.x, seeker.y)) {
+        // Unless Seeker is right on top of them (< 34px), then bolt!
+        if (distToSeeker > 36) {
+          ent.moving = false;
+          ent.disguised = true;
+          return;
+        }
+      }
+
+      ent.aiTimer -= dt;
+      if (ent.aiTimer <= 0 || Math.hypot(ent.aiTargetX - ent.x, ent.aiTargetY - ent.y) < 18) {
+        ent.aiTimer = 1.4 + Math.random() * 2.4;
+        // Pick a spot near static props to blend naturally
+        if (staticProps.length > 0 && Math.random() < 0.7) {
+          const sp = staticProps[Math.floor(Math.random() * staticProps.length)];
+          ent.aiTargetX = sp.x + (Math.random() * 36 - 18);
+          ent.aiTargetY = sp.y + (Math.random() * 36 - 18);
+          if (Math.random() < 0.55) ent.propIdx = sp.propIdx;
+        } else {
+          const spot = findOpenSpot(Math.floor(Math.random() * 4));
+          ent.aiTargetX = spot.x;
+          ent.aiTargetY = spot.y;
+        }
+        ent.disguised = true;
+      }
+
+      const dx = ent.aiTargetX - ent.x;
+      const dy = ent.aiTargetY - ent.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist > 6) {
+        const spd = diff.hiderSpeed * 0.82;
+        ent.angle = Math.atan2(dy, dx);
+        moveEntity(ent, (dx / dist) * spd, (dy / dist) * spd, dt);
+        ent.moving = true;
+      } else {
+        ent.moving = false;
+      }
+    } else if (ent.role === "SEEKER") {
+      // Seeker waits at central hub during HIDE phase
+      if (phase === "HIDE") {
+        ent.moving = false;
+        ent.angle += dt * 1.4;
+        return;
+      }
+
+      // Scan for visible moving hiders or nearby suspicious props
+      let bestTarget = null;
+      let bestDist = diff.visionRange;
+
+      for (let i = 0; i < entities.length; i++) {
+        const h = entities[i];
+        if (h.role !== "HIDER" || !h.alive) continue;
+        const d = Math.hypot(h.x - ent.x, h.y - ent.y);
+        if (d > bestDist) continue;
+        if (!hasLineOfSight(ent.x, ent.y, h.x, h.y)) continue;
+
+        // Moving props or very close props draw Seeker suspicion
+        const suspicion = h.moving ? 1.0 : (d < 52 ? 0.85 : 0.35 * diff.aiSmartness);
+        if (Math.random() < suspicion) {
+          bestDist = d;
+          bestTarget = h;
+        }
+      }
+
+      if (bestTarget) {
+        ent.aiTargetX = bestTarget.x;
+        ent.aiTargetY = bestTarget.y;
+        ent.aiTimer = 1.2;
+        if (bestDist <= diff.scanRange) {
+          triggerSeekerAction(ent);
+        }
+      } else {
+        ent.aiTimer -= dt;
+        if (ent.aiTimer <= 0 || Math.hypot(ent.aiTargetX - ent.x, ent.aiTargetY - ent.y) < 22) {
+          ent.aiTimer = 2.0 + Math.random() * 2.0;
+          const spot = findOpenSpot(Math.floor(Math.random() * 4));
+          ent.aiTargetX = spot.x;
+          ent.aiTargetY = spot.y;
+        }
+      }
+
+      const dx = ent.aiTargetX - ent.x;
+      const dy = ent.aiTargetY - ent.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist > 6) {
+        ent.angle = Math.atan2(dy, dx);
+        moveEntity(ent, (dx / dist) * diff.seekerSpeed, (dy / dist) * diff.seekerSpeed, dt);
+        ent.moving = true;
+      } else {
+        ent.moving = false;
+      }
+    }
+  }
+
+  function update(dt) {
+    totalTime += dt;
+
+    if (toastTimer > 0) toastTimer -= dt;
+
+    // Update visual pulses & particles
+    for (let i = pulses.length - 1; i >= 0; i--) {
+      pulses[i].r += dt * 130;
+      pulses[i].alpha -= dt * 2.4;
+      if (pulses[i].alpha <= 0 || pulses[i].r >= pulses[i].maxR) pulses.splice(i, 1);
+    }
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.life -= dt;
+      if (p.life <= 0) particles.splice(i, 1);
+    }
+
+    if (gameState === STATE.ROLE_REVEAL) {
+      revealTimer -= dt;
+      if (revealTimer <= 0) {
+        gameState = STATE.PLAYING;
+      }
+      return;
+    }
+
+    if (gameState !== STATE.PLAYING) return;
+
+    // Phase countdown timer
+    phaseTimer -= dt;
+    if (phaseTimer <= 0) {
+      if (phase === "HIDE") {
+        phase = "SEEK";
+        phaseTimer = LENGTH_PRESETS[settings.lenIdx].seekSec;
+        SFX.scan();
+        showToast("SEEK PHASE STARTED!", "#fb7185", 2.0);
+      } else {
+        // Time expired with at least 1 Hider alive -> Hiders win!
+        endMatch("HIDERS", countAliveHiders() + " Hider(s) Survived!");
+        return;
+      }
+    }
+
+    const diff = DIFFICULTIES[settings.diffIdx];
+    const player = getPlayer();
+
+    // Update all 10 entities
+    for (let i = 0; i < entities.length; i++) {
+      const ent = entities[i];
+      if (!ent.alive) continue;
+
+      if (ent.scanCooldown > 0) ent.scanCooldown = Math.max(0, ent.scanCooldown - dt);
+      if (ent.stunTimer > 0) ent.stunTimer = Math.max(0, ent.stunTimer - dt);
+      if (ent.ambushCooldown > 0) ent.ambushCooldown = Math.max(0, ent.ambushCooldown - dt);
+
+      if (ent.isPlayer) {
+        if (ent.stunTimer > 0 || (ent.role === "SEEKER" && phase === "HIDE")) {
+          ent.moving = false;
+        } else {
+          let ix = (keys.right ? 1 : 0) - (keys.left ? 1 : 0);
+          let iy = (keys.down ? 1 : 0) - (keys.up ? 1 : 0);
+          if (ix !== 0 || iy !== 0) {
+            const len = Math.hypot(ix, iy);
+            ix /= len;
+            iy /= len;
+            const baseSpd = ent.role === "SEEKER" ? diff.seekerSpeed : diff.hiderSpeed * 0.84;
+            ent.angle = Math.atan2(iy, ix);
+            moveEntity(ent, ix * baseSpd, iy * baseSpd, dt);
+            ent.moving = true;
+            if (Math.random() < 0.14) {
+              spawnDust(ent.x, ent.y + 6, "rgba(148,163,184,0.45)", 1);
+            }
+          } else {
+            ent.moving = false;
+          }
+        }
+      } else {
+        updateAI(ent, dt);
+      }
+    }
+
+    // Smooth camera tracking centered on player (or Seeker if player was caught)
+    const camTarget = player.alive ? player : (getSeeker() || player);
+    const targetCamX = Math.max(0, Math.min(WORLD_W - W, camTarget.x - W * 0.5));
+    const targetCamY = Math.max(0, Math.min(WORLD_H - VIEW_H, camTarget.y - VIEW_H * 0.5));
+    cam.x += (targetCamX - cam.x) * Math.min(1, dt * 10);
+    cam.y += (targetCamY - cam.y) * Math.min(1, dt * 10);
+  }
+
+  // =========================================================================
+  // 11. 240x320 UI & VIEWPORT RENDERING
+  // =========================================================================
+  function formatTime(sec) {
+    const s = Math.max(0, Math.ceil(sec));
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return m + ":" + (r < 10 ? "0" : "") + r;
+  }
+
+  function drawSoftkeyBar(leftLabel, centerLabel, rightLabel) {
+    const y = H - SOFT_H;
+    ctx.fillStyle = "#090d16";
+    ctx.fillRect(0, y, W, SOFT_H);
+    ctx.fillStyle = "#1e293b";
+    ctx.fillRect(0, y, W, 1);
+
+    ctx.font = "bold 10px monospace";
+    ctx.textBaseline = "middle";
+
+    // Left Softkey (*)
+    ctx.textAlign = "left";
+    ctx.fillStyle = "#38bdf8";
+    ctx.fillText("* " + leftLabel, 6, y + SOFT_H * 0.5 + 1);
+
+    // Center Action (5)
+    if (centerLabel) {
+      ctx.textAlign = "center";
+      ctx.fillStyle = "#fbbf24";
+      ctx.fillText("[5] " + centerLabel, W * 0.5, y + SOFT_H * 0.5 + 1);
+    }
+
+    // Right Softkey (#)
+    ctx.textAlign = "right";
+    ctx.fillStyle = "#94a3b8";
+    ctx.fillText(rightLabel + " #", W - 6, y + SOFT_H * 0.5 + 1);
+  }
+
+  function drawSetupScreen() {
+    ctx.fillStyle = "#0b0f19";
+    ctx.fillRect(0, 0, W, H);
+
+    // Header banner
+    ctx.fillStyle = "#131a2a";
+    ctx.fillRect(0, 0, W, 58);
+    ctx.fillStyle = "#1e293b";
+    ctx.fillRect(0, 57, W, 1);
+
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.font = "bold 18px monospace";
+    ctx.fillStyle = "#38bdf8";
+    ctx.fillText("HIDE N SEEK", W * 0.5, 22);
+
+    ctx.font = "10px monospace";
+    ctx.fillStyle = "#94a3b8";
+    ctx.fillText("9 HIDERS vs 1 SEEKER • 50/50 ROLE", W * 0.5, 42);
+
+    // 3 Config Cards + Start Button
+    const diff = DIFFICULTIES[settings.diffIdx];
+    const len = LENGTH_PRESETS[settings.lenIdx];
+    const rows = [
+      {
+        label: "DIFFICULTY",
+        val: "< " + diff.name.toUpperCase() + " >",
+        sub: "Seeker Speed & Vision",
+        color: diff.color
+      },
+      {
+        label: "MATCH TIME",
+        val: "< " + len.label + " >",
+        sub: "Hide " + len.hideSec + "s / Seek " + (len.seekSec / 60) + "m" + (len.seekSec % 60 ? (len.seekSec % 60) + "s" : ""),
+        color: "#38bdf8"
+      },
+      {
+        label: "HIDER-SEEKER SWAP",
+        val: settings.swapEnabled ? "< ON >" : "< OFF >",
+        sub: settings.swapEnabled ? "Hider can tag & swap Seeker" : "Classic tag elimination",
+        color: settings.swapEnabled ? "#fbbf24" : "#64748b"
+      }
+    ];
+
+    for (let i = 0; i < rows.length; i++) {
+      const y = 68 + i * 47;
+      const active = (setupCursor === i);
+
+      ctx.fillStyle = active ? "#1e293b" : "#131a2a";
+      ctx.fillRect(10, y, W - 20, 41);
+      ctx.strokeStyle = active ? "#38bdf8" : "#1e293b";
+      ctx.lineWidth = active ? 1.5 : 1;
+      ctx.strokeRect(10, y, W - 20, 41);
+
+      ctx.textAlign = "left";
+      ctx.font = "bold 10px monospace";
+      ctx.fillStyle = active ? "#f8fafc" : "#94a3b8";
+      ctx.fillText(rows[i].label, 16, y + 13);
+
+      ctx.textAlign = "right";
+      ctx.font = "bold 11px monospace";
+      ctx.fillStyle = rows[i].color;
+      ctx.fillText(rows[i].val, W - 16, y + 13);
+
+      ctx.textAlign = "left";
+      ctx.font = "9px monospace";
+      ctx.fillStyle = "#64748b";
+      ctx.fillText(rows[i].sub, 16, y + 29);
+    }
+
+    // Start Match Button
+    const btnY = 214;
+    const btnActive = (setupCursor === 3);
+    ctx.fillStyle = btnActive ? "#0284c7" : "#1e293b";
+    ctx.fillRect(10, btnY, W - 20, 36);
+    ctx.strokeStyle = btnActive ? "#7dd3fc" : "#38bdf8";
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(10, btnY, W - 20, 36);
+
+    ctx.textAlign = "center";
+    ctx.font = "bold 13px monospace";
+    ctx.fillStyle = "#ffffff";
+    ctx.fillText("START MATCH [5]", W * 0.5, btnY + 18);
+
+    // Keypad hint
+    ctx.font = "9px monospace";
+    ctx.fillStyle = "#64748b";
+    ctx.fillText("2/8: Move  4/6: Change  5: Select", W * 0.5, 272);
+
+    drawSoftkeyBar("PLAY", "SELECT", soundOn ? "SFX:ON" : "SFX:OFF");
+  }
+
+  function drawTopHUD() {
+    ctx.fillStyle = "#090d16";
+    ctx.fillRect(0, 0, W, HUD_H);
+    ctx.fillStyle = "#1e293b";
+    ctx.fillRect(0, HUD_H - 1, W, 1);
+
+    const player = getPlayer();
+    const aliveHiders = countAliveHiders();
+
+    ctx.textBaseline = "middle";
+    const midY = HUD_H * 0.5;
+
+    // Phase Badge
+    const isHide = phase === "HIDE";
+    ctx.fillStyle = isHide ? "#065f46" : "#881337";
+    ctx.fillRect(4, 4, 38, 17);
+    ctx.textAlign = "center";
+    ctx.font = "bold 9px monospace";
+    ctx.fillStyle = isHide ? "#34d399" : "#fda4af";
+    ctx.fillText(isHide ? "HIDE" : "SEEK", 23, midY);
+
+    // Timer
+    ctx.textAlign = "left";
+    ctx.font = "bold 11px monospace";
+    ctx.fillStyle = phaseTimer <= 10 ? "#fb7185" : "#f8fafc";
+    ctx.fillText(formatTime(phaseTimer), 46, midY);
+
+    // Alive Hiders Counter
+    ctx.textAlign = "center";
+    ctx.font = "bold 10px monospace";
+    ctx.fillStyle = "#38bdf8";
+    ctx.fillText("H:" + aliveHiders + "/9", 112, midY);
+
+    // Swap indicator pill
+    if (settings.swapEnabled) {
+      ctx.fillStyle = "#451a03";
+      ctx.fillRect(138, 5, 32, 15);
+      ctx.font = "bold 8px monospace";
+      ctx.fillStyle = "#fbbf24";
+      ctx.fillText("SWAP", 154, midY);
+    }
+
+    // Player Role Badge
+    const isSeeker = player.role === "SEEKER";
+    ctx.fillStyle = isSeeker ? "#9f1239" : "#0369a1";
+    ctx.fillRect(174, 4, 62, 17);
+    ctx.textAlign = "center";
+    ctx.font = "bold 9px monospace";
+    ctx.fillStyle = "#ffffff";
+    ctx.fillText(player.alive ? player.role : "CAUGHT", 205, midY);
+  }
+
+  function drawMinimap() {
+    const mmW = mapZoomFull ? 144 : 54;
+    const mmH = mapZoomFull ? 122 : 46;
+    const mmX = mapZoomFull ? (W - mmW) * 0.5 : W - mmW - 5;
+    const mmY = mapZoomFull ? HUD_H + (VIEW_H - mmH) * 0.5 : HUD_H + 5;
+
+    ctx.fillStyle = "rgba(9, 13, 22, 0.85)";
+    ctx.fillRect(mmX - 1, mmY - 1, mmW + 2, mmH + 2);
+    ctx.strokeStyle = "#334155";
+    ctx.lineWidth = 1;
+    ctx.strokeRect(mmX - 1, mmY - 1, mmW + 2, mmH + 2);
+
+    // Draw scaled walls
+    const sx = mmW / WORLD_W;
+    const sy = mmH / WORLD_H;
+    ctx.fillStyle = "#475569";
+    for (let r = 0; r < ROWS; r += 2) {
+      for (let c = 0; c < COLS; c += 2) {
+        if (grid[r * COLS + c] === 1) {
+          ctx.fillRect(mmX + c * TILE * sx, mmY + r * TILE * sy, Math.max(1.5, TILE * 2 * sx), Math.max(1.5, TILE * 2 * sy));
+        }
+      }
+    }
+
+    const player = getPlayer();
+    // Draw Player & Seeker blips
+    for (let i = 0; i < entities.length; i++) {
+      const e = entities[i];
+      if (!e.alive) continue;
+      if (e.isPlayer) {
+        ctx.fillStyle = "#34d399";
+        ctx.fillRect(mmX + e.x * sx - 2, mmY + e.y * sy - 2, 4, 4);
+      } else if (e.role === "SEEKER") {
+        ctx.fillStyle = "#fb7185";
+        ctx.fillRect(mmX + e.x * sx - 2, mmY + e.y * sy - 2, 4, 4);
+      } else if (player.role === "HIDER" || !player.alive) {
+        // Allied hiders see teammates faintly on minimap
+        ctx.fillStyle = "#38bdf8";
+        ctx.fillRect(mmX + e.x * sx - 1, mmY + e.y * sy - 1, 2, 2);
+      }
+    }
+  }
+
+  function drawGameplay() {
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, HUD_H, W, VIEW_H);
+    ctx.clip();
+
+    const cx = Math.round(cam.x);
+    const cy = Math.round(cam.y);
+
+    // 1. Blit visible viewport slice from pre-rendered offscreen world canvas
+    ctx.drawImage(mapCanvas, cx, cy, W, VIEW_H, 0, HUD_H, W, VIEW_H);
+
+    // Translate into world-to-viewport coordinates
+    ctx.save();
+    ctx.translate(-cx, HUD_H - cy);
+
+    // 2. Seeker subtle vision/scan indicator
+    const seeker = getSeeker();
+    const diff = DIFFICULTIES[settings.diffIdx];
+    if (seeker && phase === "SEEK") {
+      ctx.strokeStyle = "rgba(251, 113, 133, 0.22)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.arc(seeker.x, seeker.y, diff.scanRange, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    // 3. Collect all visible drawable objects (static props + alive entities) & Y-sort
+    const drawList = [];
+    for (let i = 0; i < staticProps.length; i++) {
+      const sp = staticProps[i];
+      if (sp.x < cx - 28 || sp.x > cx + W + 28 || sp.y < cy - 28 || sp.y > cy + VIEW_H + 28) continue;
+      drawList.push({ y: sp.y, type: "prop", data: sp });
+    }
+    for (let i = 0; i < entities.length; i++) {
+      const ent = entities[i];
+      if (!ent.alive) continue;
+      if (ent.x < cx - 28 || ent.x > cx + W + 28 || ent.y < cy - 28 || ent.y > cy + VIEW_H + 28) continue;
+      drawList.push({ y: ent.y, type: "ent", data: ent });
+    }
+    drawList.sort(function (a, b) { return a.y - b.y; });
+
+    for (let i = 0; i < drawList.length; i++) {
+      const item = drawList[i];
+      if (item.type === "prop") {
+        drawProp(ctx, item.data.propIdx, item.data.x, item.data.y, 0, false, null);
+      } else {
+        drawCharacter(ctx, item.data, totalTime);
+      }
+    }
+
+    // 4. Particles & Pulse Rings
+    for (let i = 0; i < particles.length; i++) {
+      const p = particles[i];
+      ctx.fillStyle = p.color;
+      ctx.fillRect(Math.round(p.x), Math.round(p.y), 2, 2);
+    }
+    for (let i = 0; i < pulses.length; i++) {
+      const pu = pulses[i];
+      ctx.strokeStyle = pu.color;
+      ctx.globalAlpha = Math.max(0, pu.alpha);
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(pu.x, pu.y, pu.r, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+    }
+
+    ctx.restore(); // End world translation
+
+    // 5. Hide Phase Blindfold Curtain for Seeker
+    const player = getPlayer();
+    if (phase === "HIDE" && player.role === "SEEKER") {
+      ctx.fillStyle = "rgba(11, 15, 25, 0.86)";
+      ctx.fillRect(0, HUD_H, W, VIEW_H);
+      ctx.textAlign = "center";
+      ctx.font = "bold 13px monospace";
+      ctx.fillStyle = "#fb7185";
+      ctx.fillText("HIDERS ARE HIDING...", W * 0.5, HUD_H + VIEW_H * 0.5 - 10);
+      ctx.font = "bold 18px monospace";
+      ctx.fillStyle = "#fbbf24";
+      ctx.fillText(Math.ceil(phaseTimer) + "s", W * 0.5, HUD_H + VIEW_H * 0.5 + 14);
+    }
+
+    // 6. Tactical Contextual Prompt (Swap Ambush / Cooldown Bar)
+    if (settings.swapEnabled && phase === "SEEK" && player.role === "HIDER" && player.alive && seeker) {
+      const d = Math.hypot(seeker.x - player.x, seeker.y - player.y);
+      if (d <= 32 && player.ambushCooldown <= 0) {
+        ctx.fillStyle = "rgba(251, 191, 36, 0.92)";
+        ctx.fillRect(36, HUD_H + VIEW_H - 26, W - 72, 18);
+        ctx.textAlign = "center";
+        ctx.font = "bold 10px monospace";
+        ctx.fillStyle = "#0b0f19";
+        ctx.fillText("PRESS [5] TO SWAP!", W * 0.5, HUD_H + VIEW_H - 17);
+      }
+    }
+
+    // Seeker scan cooldown bar
+    if (player.role === "SEEKER" && player.scanCooldown > 0) {
+      const pct = 1 - (player.scanCooldown / diff.scanCooldown);
+      ctx.fillStyle = "#1e293b";
+      ctx.fillRect(70, HUD_H + VIEW_H - 12, 100, 5);
+      ctx.fillStyle = "#fb7185";
+      ctx.fillRect(70, HUD_H + VIEW_H - 12, Math.round(100 * pct), 5);
+    }
+
+    // 7. Toast Notification Banner
+    if (toastTimer > 0 && toastText) {
+      ctx.fillStyle = "rgba(9, 13, 22, 0.88)";
+      ctx.fillRect(16, HUD_H + 56, W - 32, 20);
+      ctx.strokeStyle = toastColor;
+      ctx.lineWidth = 1;
+      ctx.strokeRect(16, HUD_H + 56, W - 32, 20);
+      ctx.textAlign = "center";
+      ctx.font = "bold 9px monospace";
+      ctx.fillStyle = toastColor;
+      ctx.fillText(toastText, W * 0.5, HUD_H + 66);
+    }
+
+    // 8. Corner Minimap
+    drawMinimap();
+
+    ctx.restore(); // End viewport clip
+
+    // 9. Top HUD & Bottom Softkeys
+    drawTopHUD();
+    const centerAct = !player.alive ? "SPECTATE" : (player.role === "SEEKER" ? "SCAN/TAG" : "DISGUISE");
+    drawSoftkeyBar("PAUSE", centerAct, mapZoomFull ? "MAP-" : "MAP+");
+  }
+
+  function drawRoleRevealOverlay() {
+    drawGameplay();
+    const player = getPlayer();
+    const isSeeker = player.role === "SEEKER";
+
+    ctx.fillStyle = "rgba(11, 15, 25, 0.88)";
+    ctx.fillRect(14, 92, W - 28, 128);
+    ctx.strokeStyle = isSeeker ? "#fb7185" : "#34d399";
+    ctx.lineWidth = 2;
+    ctx.strokeRect(14, 92, W - 28, 128);
+
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.font = "10px monospace";
+    ctx.fillStyle = "#94a3b8";
+    ctx.fillText("50/50 RANDOM ASSIGNMENT", W * 0.5, 112);
+
+    ctx.font = "bold 16px monospace";
+    ctx.fillStyle = isSeeker ? "#fb7185" : "#34d399";
+    ctx.fillText("YOU ARE: " + player.role, W * 0.5, 138);
+
+    ctx.font = "9px monospace";
+    ctx.fillStyle = "#e2e8f0";
+    if (isSeeker) {
+      ctx.fillText("Find & tag all 9 Hiders!", W * 0.5, 164);
+      ctx.fillText("Press [5] near suspicious props", W * 0.5, 179);
+    } else {
+      ctx.fillText("Disguise [5] & move tactically!", W * 0.5, 164);
+      ctx.fillText(settings.swapEnabled ? "Ambush Seeker [5] to Swap!" : "Survive until time runs out!", W * 0.5, 179);
+    }
+
+    drawSoftkeyBar("PAUSE", "GO!", "MAP");
+  }
+
+  function drawPauseOverlay() {
+    drawGameplay();
+    ctx.fillStyle = "rgba(11, 15, 25, 0.88)";
+    ctx.fillRect(16, 78, W - 32, 160);
+    ctx.strokeStyle = "#38bdf8";
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(16, 78, W - 32, 160);
+
+    const player = getPlayer();
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.font = "bold 14px monospace";
+    ctx.fillStyle = "#38bdf8";
+    ctx.fillText("MATCH PAUSED", W * 0.5, 98);
+
+    ctx.font = "10px monospace";
+    ctx.fillStyle = "#f8fafc";
+    ctx.fillText("Role: " + player.role + " | Diff: " + DIFFICULTIES[settings.diffIdx].name, W * 0.5, 122);
+    ctx.fillText("Swap Mode: " + (settings.swapEnabled ? "ON" : "OFF"), W * 0.5, 138);
+
+    ctx.font = "9px monospace";
+    ctx.fillStyle = "#94a3b8";
+    ctx.fillText("2/4/6/8: Move Disguised/Seeker", W * 0.5, 162);
+    ctx.fillText("5: Cycle Prop / Scan / Swap", W * 0.5, 176);
+    ctx.fillText("#: Toggle Radar Zoom", W * 0.5, 190);
+    ctx.fillText("Press [5] or [*] to Resume", W * 0.5, 214);
+
+    drawSoftkeyBar("RESUME", "RESUME", "SETUP");
+  }
+
+  function drawGameOverScreen() {
+    ctx.fillStyle = "#0b0f19";
+    ctx.fillRect(0, 0, W, H);
+
+    const won = matchResult.playerWon;
+    const accent = won ? "#34d399" : "#fb7185";
+
+    ctx.fillStyle = "#131a2a";
+    ctx.fillRect(12, 24, W - 24, 244);
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 2;
+    ctx.strokeRect(12, 24, W - 24, 244);
+
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+
+    ctx.font = "bold 18px monospace";
+    ctx.fillStyle = accent;
+    ctx.fillText(won ? "VICTORY!" : "DEFEAT", W * 0.5, 56);
+
+    ctx.font = "bold 11px monospace";
+    ctx.fillStyle = "#f8fafc";
+    ctx.fillText(matchResult.winner + " WIN", W * 0.5, 82);
+
+    ctx.font = "10px monospace";
+    ctx.fillStyle = "#94a3b8";
+    ctx.fillText(matchResult.reason, W * 0.5, 102);
+
+    // Match Stats Box
+    ctx.fillStyle = "#0b0f19";
+    ctx.fillRect(24, 122, W - 48, 86);
+    ctx.font = "10px monospace";
+    ctx.fillStyle = "#e2e8f0";
+    ctx.fillText("Final Role: " + getPlayer().role, W * 0.5, 140);
+    ctx.fillText("Hiders Caught: " + matchResult.caughtCount + " / 9", W * 0.5, 158);
+    ctx.fillText("Role Swaps: " + matchResult.swapsCount, W * 0.5, 176);
+    ctx.fillText("Difficulty: " + DIFFICULTIES[settings.diffIdx].name, W * 0.5, 194);
+
+    ctx.font = "bold 10px monospace";
+    ctx.fillStyle = "#fbbf24";
+    ctx.fillText("[5] / [*]: Quick Rematch", W * 0.5, 228);
+    ctx.fillStyle = "#94a3b8";
+    ctx.fillText("[#]: Match Setup", W * 0.5, 246);
+
+    drawSoftkeyBar("AGAIN", "REMATCH", "SETUP");
+  }
+
+  // =========================================================================
+  // 12. FIXED/CLAMPED DELTA-TIME MAIN LOOP
+  // =========================================================================
+  let lastTs = 0;
+  function frame(ts) {
+    if (!lastTs) lastTs = ts;
+    const dt = Math.min(0.05, (ts - lastTs) / 1000);
+    lastTs = ts;
+
+    update(dt);
+
+    if (gameState === STATE.SETUP) drawSetupScreen();
+    else if (gameState === STATE.ROLE_REVEAL) drawRoleRevealOverlay();
+    else if (gameState === STATE.PLAYING) drawGameplay();
+    else if (gameState === STATE.PAUSED) drawPauseOverlay();
+    else if (gameState === STATE.GAMEOVER) drawGameOverScreen();
+
+    requestAnimationFrame(frame);
+  }
+
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
