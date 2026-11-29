@@ -1,0 +1,1786 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Primal War</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    background-color: #07090d;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    font-family: 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+  }
+  #game-wrap {
+    position: relative;
+    width: 240px;
+    height: 320px;
+    background: #0f131a;
+    box-shadow: 0 0 28px rgba(0, 0, 0, 0.9), 0 0 0 1px #1e2633;
+    overflow: hidden;
+  }
+  canvas {
+    display: block;
+    width: 240px;
+    height: 320px;
+    image-rendering: pixelated;
+    image-rendering: crisp-edges;
+  }
+</style>
+</head>
+<body>
+<div id="game-wrap">
+  <canvas id="game" width="240" height="320"></canvas>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  // =========================================================================
+  // 1. CONSTANTS & VIEWPORT CONFIG (240x320 MocorOS / CloudMosa Optimized)
+  // =========================================================================
+  var W = 240;
+  var H = 320;
+  var SOFTKEY_H = 18;
+  var ARENA_H = H - SOFTKEY_H; // 302px playable view
+  var WORLD_SIZE = 1200;
+  var TOTAL_FIGHTERS = 10;
+
+  var canvas = document.getElementById('game');
+  var ctx = canvas.getContext('2d', { alpha: false });
+
+  // Safe localStorage wrapper for feature phone environments
+  var storage = {
+    get: function (k, def) {
+      try {
+        var v = window.localStorage.getItem(k);
+        return v !== null ? v : def;
+      } catch (e) {
+        return def;
+      }
+    },
+    set: function (k, v) {
+      try {
+        window.localStorage.setItem(k, String(v));
+      } catch (e) {}
+    }
+  };
+
+  // =========================================================================
+  // 2. LIGHTWEIGHT PROCEDURAL WEB AUDIO SYNTHESIZER (Zero External Assets)
+  // =========================================================================
+  var Sound = (function () {
+    var audioCtx = null;
+    var muted = storage.get('pw_mute', '0') === '1';
+
+    function init() {
+      if (muted) return;
+      try {
+        if (!audioCtx) {
+          var AC = window.AudioContext || window.webkitAudioContext;
+          if (AC) audioCtx = new AC();
+        }
+        if (audioCtx && audioCtx.state === 'suspended') {
+          audioCtx.resume();
+        }
+      } catch (e) {}
+    }
+
+    function tone(freq1, freq2, dur, type, vol) {
+      if (muted) return;
+      try {
+        init();
+        if (!audioCtx) return;
+        var now = audioCtx.currentTime;
+        var osc = audioCtx.createOscillator();
+        var gain = audioCtx.createGain();
+        osc.type = type || 'triangle';
+        osc.frequency.setValueAtTime(freq1, now);
+        if (freq2 !== freq1) {
+          osc.frequency.exponentialRampToValueAtTime(Math.max(20, freq2), now + dur);
+        }
+        gain.gain.setValueAtTime(vol || 0.08, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+        osc.start(now);
+        osc.stop(now + dur + 0.01);
+      } catch (e) {}
+    }
+
+    return {
+      isMuted: function () { return muted; },
+      toggleMute: function () {
+        muted = !muted;
+        storage.set('pw_mute', muted ? '1' : '0');
+        if (!muted) tone(520, 780, 0.09, 'sine', 0.08);
+        return muted;
+      },
+      nav: function () { tone(440, 520, 0.05, 'sine', 0.05); },
+      spear: function () { tone(380, 140, 0.11, 'triangle', 0.08); },
+      bow: function () { tone(680, 260, 0.09, 'sine', 0.07); },
+      dash: function () { tone(220, 560, 0.14, 'sine', 0.09); },
+      hit: function () { tone(160, 55, 0.10, 'sawtooth', 0.09); },
+      kill: function () {
+        tone(330, 440, 0.08, 'triangle', 0.09);
+        setTimeout(function () { tone(550, 740, 0.14, 'triangle', 0.09); }, 70);
+      },
+      pickup: function () { tone(520, 920, 0.13, 'sine', 0.08); },
+      win: function () {
+        tone(440, 440, 0.10, 'triangle', 0.09);
+        setTimeout(function () { tone(554, 554, 0.10, 'triangle', 0.09); }, 100);
+        setTimeout(function () { tone(659, 880, 0.25, 'triangle', 0.10); }, 200);
+      },
+      lose: function () {
+        tone(300, 220, 0.15, 'sawtooth', 0.08);
+        setTimeout(function () { tone(210, 110, 0.28, 'sawtooth', 0.08); }, 150);
+      }
+    };
+  })();
+
+  // =========================================================================
+  // 3. AI DIFFICULTY PROFILES (5 Distinct Tiers)
+  // =========================================================================
+  var DIFFICULTIES = [
+    {
+      id: 'veryeasy',
+      name: 'Very Easy',
+      color: '#34d399',
+      reactInterval: 0.65,
+      aimSpread: 0.42,
+      aggroRange: 135,
+      speedMult: 0.80,
+      dashChance: 0.02,
+      pickupInterest: 0.20,
+      predictFactor: 0.0,
+      thirdParty: false,
+      stormAwareness: 0.45
+    },
+    {
+      id: 'easy',
+      name: 'Easy',
+      color: '#38bdf8',
+      reactInterval: 0.45,
+      aimSpread: 0.28,
+      aggroRange: 165,
+      speedMult: 0.88,
+      dashChance: 0.08,
+      pickupInterest: 0.45,
+      predictFactor: 0.15,
+      thirdParty: false,
+      stormAwareness: 0.65
+    },
+    {
+      id: 'normal',
+      name: 'Normal',
+      color: '#fbbf24',
+      reactInterval: 0.28,
+      aimSpread: 0.16,
+      aggroRange: 195,
+      speedMult: 0.96,
+      dashChance: 0.22,
+      pickupInterest: 0.72,
+      predictFactor: 0.45,
+      thirdParty: false,
+      stormAwareness: 0.85
+    },
+    {
+      id: 'hard',
+      name: 'Hard',
+      color: '#fb7185',
+      reactInterval: 0.16,
+      aimSpread: 0.08,
+      aggroRange: 230,
+      speedMult: 1.02,
+      dashChance: 0.45,
+      pickupInterest: 0.88,
+      predictFactor: 0.75,
+      thirdParty: true,
+      stormAwareness: 0.96
+    },
+    {
+      id: 'legend',
+      name: 'Legend',
+      color: '#c084fc',
+      reactInterval: 0.08,
+      aimSpread: 0.025,
+      aggroRange: 270,
+      speedMult: 1.07,
+      dashChance: 0.72,
+      pickupInterest: 0.95,
+      predictFactor: 1.0,
+      thirdParty: true,
+      stormAwareness: 1.0
+    }
+  ];
+
+  var RIVAL_NAMES = [
+    'Korg', 'Vex', 'Thraxx', 'Zula', 'Bram',
+    'Nyx', 'Grom', 'Sora', 'Drak', 'Kael', 'Ruk', 'Tala'
+  ];
+
+  // =========================================================================
+  // 4. GAME STATE & ENTITIES
+  // =========================================================================
+  var STATE = {
+    TITLE: 0,
+    PLAYING: 1,
+    PAUSED: 2,
+    GAMEOVER: 3
+  };
+
+  var gameState = STATE.TITLE;
+  var selectedDiffIdx = parseInt(storage.get('pw_diff', '2'), 10);
+  if (isNaN(selectedDiffIdx) || selectedDiffIdx < 0 || selectedDiffIdx > 4) selectedDiffIdx = 2;
+  var totalWins = parseInt(storage.get('pw_wins', '0'), 10) || 0;
+
+  var keys = {
+    up: false,
+    down: false,
+    left: false,
+    right: false
+  };
+
+  var world = {
+    fighters: [],
+    projectiles: [],
+    pickups: [],
+    obstacles: [],
+    particles: [],
+    floatTexts: [],
+    groundMarks: [],
+    camera: { x: 0, y: 0, shake: 0 },
+    storm: {
+      x: WORLD_SIZE / 2,
+      y: WORLD_SIZE / 2,
+      radius: 780,
+      targetRadius: 780,
+      minRadius: 70,
+      shrinkTimer: 6.0,
+      tickTimer: 0
+    },
+    matchTime: 0,
+    aliveCount: TOTAL_FIGHTERS,
+    killFeed: [],
+    playerResult: {
+      won: false,
+      place: 10,
+      kills: 0,
+      killerName: '',
+      time: 0
+    }
+  };
+
+  // =========================================================================
+  // 5. UTILITY MATH HELPERS
+  // =========================================================================
+  function clamp(v, min, max) {
+    return v < min ? min : (v > max ? max : v);
+  }
+
+  function distSq(ax, ay, bx, by) {
+    var dx = bx - ax;
+    var dy = by - ay;
+    return dx * dx + dy * dy;
+  }
+
+  function dist(ax, ay, bx, by) {
+    return Math.sqrt(distSq(ax, ay, bx, by));
+  }
+
+  function randRange(min, max) {
+    return min + Math.random() * (max - min);
+  }
+
+  function randInt(min, max) {
+    return Math.floor(randRange(min, max + 1));
+  }
+
+  // =========================================================================
+  // 6. WORLD & MATCH INITIALIZATION
+  // =========================================================================
+  function createFighter(id, name, isPlayer, x, y, color) {
+    return {
+      id: id,
+      name: name,
+      isPlayer: isPlayer,
+      x: x,
+      y: y,
+      vx: 0,
+      vy: 0,
+      radius: 10,
+      hp: 100,
+      maxHp: 100,
+      alive: true,
+      color: color,
+      facing: randRange(0, Math.PI * 2),
+      weapon: 'spear', // 'spear' or 'bow'
+      spearTier: 1,    // 1 = Flint Spear, 2 = Obsidian Heavy Spear
+      boostTimer: 0,   // Amber Totem speed & damage buff
+      attackCd: 0,
+      dashCd: 0,
+      dashTimer: 0,
+      dashDirX: 0,
+      dashDirY: 0,
+      hitFlash: 0,
+      swingAnim: 0,
+      kills: 0,
+      // AI brain state
+      aiTimer: randRange(0.05, 0.35),
+      aiMoveX: 0,
+      aiMoveY: 0,
+      aiTargetId: -1,
+      aiStrafeDir: Math.random() < 0.5 ? 1 : -1
+    };
+  }
+
+  function spawnPickup(type, x, y) {
+    world.pickups.push({
+      type: type, // 'heal', 'spear', 'amber'
+      x: x,
+      y: y,
+      radius: 8,
+      bob: randRange(0, Math.PI * 2),
+      life: 45
+    });
+  }
+
+  function initMatch() {
+    world.fighters = [];
+    world.projectiles = [];
+    world.pickups = [];
+    world.obstacles = [];
+    world.particles = [];
+    world.floatTexts = [];
+    world.groundMarks = [];
+    world.killFeed = [];
+    world.matchTime = 0;
+    world.aliveCount = TOTAL_FIGHTERS;
+
+    // Storm setup
+    world.storm.x = WORLD_SIZE / 2 + randRange(-80, 80);
+    world.storm.y = WORLD_SIZE / 2 + randRange(-80, 80);
+    world.storm.radius = 760;
+    world.storm.targetRadius = 760;
+    world.storm.shrinkTimer = 5.0;
+    world.storm.tickTimer = 0;
+
+    // Subtle volcanic ground pebbles & cracks
+    for (var g = 0; g < 85; g++) {
+      world.groundMarks.push({
+        x: randRange(30, WORLD_SIZE - 30),
+        y: randRange(30, WORLD_SIZE - 30),
+        r: randRange(2, 6),
+        kind: g % 3
+      });
+    }
+
+    // Generate circular obsidian boulders & primal totems
+    var obsAttempts = 0;
+    while (world.obstacles.length < 22 && obsAttempts < 200) {
+      obsAttempts++;
+      var ox = randRange(90, WORLD_SIZE - 90);
+      var oy = randRange(90, WORLD_SIZE - 90);
+      var orad = randRange(16, 28);
+      var ok = true;
+      for (var i = 0; i < world.obstacles.length; i++) {
+        if (dist(ox, oy, world.obstacles[i].x, world.obstacles[i].y) < orad + world.obstacles[i].radius + 45) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) {
+        world.obstacles.push({
+          x: ox,
+          y: oy,
+          radius: orad,
+          isTotem: world.obstacles.length % 4 === 0
+        });
+      }
+    }
+
+    // Spawn 10 fighters spaced around the primal arena
+    var aiColors = [
+      '#f43f5e', '#fb923c', '#facc15', '#a3e635',
+      '#38bdf8', '#818cf8', '#e879f9', '#f87171', '#fbbf24'
+    ];
+    var usedNames = RIVAL_NAMES.slice().sort(function () { return Math.random() - 0.5; });
+
+    for (var f = 0; f < TOTAL_FIGHTERS; f++) {
+      var angle = (f / TOTAL_FIGHTERS) * Math.PI * 2 + randRange(-0.18, 0.18);
+      var spawnDist = randRange(260, 470);
+      var fx = clamp(WORLD_SIZE / 2 + Math.cos(angle) * spawnDist, 65, WORLD_SIZE - 65);
+      var fy = clamp(WORLD_SIZE / 2 + Math.sin(angle) * spawnDist, 65, WORLD_SIZE - 65);
+
+      // Nudge clear of obstacles
+      for (var o = 0; o < world.obstacles.length; o++) {
+        var ob = world.obstacles[o];
+        var d = dist(fx, fy, ob.x, ob.y);
+        if (d < ob.radius + 18) {
+          var pushAng = Math.atan2(fy - ob.y, fx - ob.x);
+          fx = ob.x + Math.cos(pushAng) * (ob.radius + 22);
+          fy = ob.y + Math.sin(pushAng) * (ob.radius + 22);
+        }
+      }
+
+      if (f === 0) {
+        world.fighters.push(createFighter(0, 'YOU', true, fx, fy, '#00e5ff'));
+      } else {
+        world.fighters.push(createFighter(f, usedNames[f - 1], false, fx, fy, aiColors[(f - 1) % aiColors.length]));
+      }
+    }
+
+    // Spawn initial supply pickups
+    var types = ['heal', 'spear', 'amber'];
+    for (var p = 0; p < 18; p++) {
+      spawnPickup(types[p % 3], randRange(80, WORLD_SIZE - 80), randRange(80, WORLD_SIZE - 80));
+    }
+
+    var player = world.fighters[0];
+    world.camera.x = clamp(player.x - W / 2, 0, WORLD_SIZE - W);
+    world.camera.y = clamp(player.y - ARENA_H / 2, 0, WORLD_SIZE - ARENA_H);
+    world.camera.shake = 0;
+  }
+
+  // =========================================================================
+  // 7. COMBAT, PROJECTILES & FEEDBACK
+  // =========================================================================
+  function addParticles(x, y, color, count, speed) {
+    if (world.particles.length > 90) return; // Cap for feature-phone FPS
+    for (var i = 0; i < count; i++) {
+      var a = randRange(0, Math.PI * 2);
+      var s = randRange(speed * 0.35, speed);
+      world.particles.push({
+        x: x,
+        y: y,
+        vx: Math.cos(a) * s,
+        vy: Math.sin(a) * s,
+        life: randRange(0.18, 0.38),
+        maxLife: 0.38,
+        color: color,
+        size: randRange(1.5, 3.2)
+      });
+    }
+  }
+
+  function addFloatText(x, y, text, color) {
+    if (world.floatTexts.length > 18) world.floatTexts.shift();
+    world.floatTexts.push({
+      x: x,
+      y: y,
+      text: text,
+      color: color,
+      life: 0.75
+    });
+  }
+
+  function pushKillFeed(text, color) {
+    world.killFeed.unshift({ text: text, color: color, life: 3.2 });
+    if (world.killFeed.length > 2) world.killFeed.pop();
+  }
+
+  function findAutoAimTarget(fighter, maxRange) {
+    var best = null;
+    var bestScore = Infinity;
+    for (var i = 0; i < world.fighters.length; i++) {
+      var other = world.fighters[i];
+      if (!other.alive || other.id === fighter.id) continue;
+      var d = dist(fighter.x, fighter.y, other.x, other.y);
+      if (d <= maxRange) {
+        // Prefer closer + lower HP targets
+        var score = d + other.hp * 0.45;
+        if (score < bestScore) {
+          bestScore = score;
+          best = other;
+        }
+      }
+    }
+    return best;
+  }
+
+  function performAttack(fighter) {
+    if (!fighter.alive || fighter.attackCd > 0) return;
+
+    var diff = DIFFICULTIES[selectedDiffIdx];
+    var range = fighter.weapon === 'spear' ? 148 : 215;
+    var aimAngle = fighter.facing;
+
+    if (fighter.isPlayer) {
+      // Smart T9 auto-aim lock onto nearest rival within weapon range
+      var target = findAutoAimTarget(fighter, range);
+      if (target) {
+        var travelTime = dist(fighter.x, fighter.y, target.x, target.y) / (fighter.weapon === 'spear' ? 285 : 375);
+        var tx = target.x + target.vx * travelTime * 0.45;
+        var ty = target.y + target.vy * travelTime * 0.45;
+        aimAngle = Math.atan2(ty - fighter.y, tx - fighter.x);
+        fighter.facing = aimAngle;
+      }
+    } else if (fighter.aiTargetId >= 0) {
+      var aiT = world.fighters[fighter.aiTargetId];
+      if (aiT && aiT.alive) {
+        var pSpeed = fighter.weapon === 'spear' ? 280 : 370;
+        var tTime = dist(fighter.x, fighter.y, aiT.x, aiT.y) / pSpeed;
+        var px = aiT.x + aiT.vx * tTime * diff.predictFactor;
+        var py = aiT.y + aiT.vy * tTime * diff.predictFactor;
+        aimAngle = Math.atan2(py - fighter.y, px - fighter.x) + randRange(-diff.aimSpread, diff.aimSpread);
+        fighter.facing = aimAngle;
+      }
+    }
+
+    var dmgMult = fighter.boostTimer > 0 ? 1.28 : 1.0;
+
+    if (fighter.weapon === 'spear') {
+      fighter.attackCd = fighter.spearTier > 1 ? 0.36 : 0.44;
+      fighter.swingAnim = 0.18;
+      var baseDmg = (fighter.spearTier > 1 ? 26 : 19) * dmgMult;
+
+      // Close-range melee cleave arc check
+      for (var i = 0; i < world.fighters.length; i++) {
+        var foe = world.fighters[i];
+        if (!foe.alive || foe.id === fighter.id) continue;
+        var d = dist(fighter.x, fighter.y, foe.x, foe.y);
+        if (d <= 30) {
+          var angToFoe = Math.atan2(foe.y - fighter.y, foe.x - fighter.x);
+          var diffAng = Math.abs(Math.atan2(Math.sin(angToFoe - aimAngle), Math.cos(angToFoe - aimAngle)));
+          if (diffAng < 1.1) {
+            damageFighter(foe, Math.round(baseDmg * 1.15), fighter, Math.cos(aimAngle) * 150, Math.sin(aimAngle) * 150);
+          }
+        }
+      }
+
+      // Throw primal spear projectile
+      world.projectiles.push({
+        ownerId: fighter.id,
+        kind: fighter.spearTier > 1 ? 'heavyspear' : 'spear',
+        x: fighter.x + Math.cos(aimAngle) * 12,
+        y: fighter.y + Math.sin(aimAngle) * 12,
+        vx: Math.cos(aimAngle) * 285,
+        vy: Math.sin(aimAngle) * 285,
+        angle: aimAngle,
+        dmg: Math.round(baseDmg),
+        life: 0.52,
+        color: fighter.spearTier > 1 ? '#fbbf24' : (fighter.isPlayer ? '#00e5ff' : '#f87171')
+      });
+
+      if (fighter.isPlayer) Sound.spear();
+    } else {
+      // Hunter Bow: faster, longer range, crisp shot
+      fighter.attackCd = 0.52;
+      fighter.swingAnim = 0.14;
+      var bowDmg = Math.round(17 * dmgMult);
+
+      world.projectiles.push({
+        ownerId: fighter.id,
+        kind: 'arrow',
+        x: fighter.x + Math.cos(aimAngle) * 12,
+        y: fighter.y + Math.sin(aimAngle) * 12,
+        vx: Math.cos(aimAngle) * 380,
+        vy: Math.sin(aimAngle) * 380,
+        angle: aimAngle,
+        dmg: bowDmg,
+        life: 0.60,
+        color: '#a3e635'
+      });
+
+      if (fighter.isPlayer) Sound.bow();
+    }
+  }
+
+  function performDash(fighter) {
+    if (!fighter.alive || fighter.dashCd > 0 || fighter.dashTimer > 0) return;
+    fighter.dashTimer = 0.18;
+    fighter.dashCd = 2.2;
+    var dx = Math.cos(fighter.facing);
+    var dy = Math.sin(fighter.facing);
+
+    if (fighter.isPlayer) {
+      var mx = (keys.right ? 1 : 0) - (keys.left ? 1 : 0);
+      var my = (keys.down ? 1 : 0) - (keys.up ? 1 : 0);
+      if (mx !== 0 || my !== 0) {
+        var len = Math.sqrt(mx * mx + my * my);
+        dx = mx / len;
+        dy = my / len;
+        fighter.facing = Math.atan2(dy, dx);
+      }
+      Sound.dash();
+    }
+    fighter.dashDirX = dx;
+    fighter.dashDirY = dy;
+    addParticles(fighter.x, fighter.y, fighter.isPlayer ? '#00e5ff' : '#fbbf24', 7, 90);
+  }
+
+  function damageFighter(target, amount, attacker, kbX, kbY) {
+    if (!target.alive) return;
+    // Brief invulnerability frames during dash
+    if (target.dashTimer > 0.04) {
+      if (target.isPlayer) addFloatText(target.x, target.y - 12, 'DODGE!', '#00e5ff');
+      return;
+    }
+
+    target.hp -= amount;
+    target.hitFlash = 0.14;
+    target.vx += kbX || 0;
+    target.vy += kbY || 0;
+
+    addParticles(target.x, target.y, '#ff5722', 6, 110);
+    addFloatText(target.x, target.y - 12, '-' + amount, target.isPlayer ? '#ff5252' : '#fbbf24');
+
+    if (target.isPlayer || (attacker && attacker.isPlayer)) {
+      Sound.hit();
+      if (target.isPlayer) world.camera.shake = 4.5;
+    }
+
+    if (target.hp <= 0) {
+      target.hp = 0;
+      target.alive = false;
+      var place = world.aliveCount;
+      world.aliveCount--;
+
+      addParticles(target.x, target.y, target.color, 16, 150);
+      // Drop loot on death
+      spawnPickup('heal', target.x + randRange(-8, 8), target.y + randRange(-8, 8));
+      if (target.spearTier > 1 || Math.random() < 0.45) {
+        spawnPickup(Math.random() < 0.5 ? 'spear' : 'amber', target.x + randRange(-10, 10), target.y + randRange(-10, 10));
+      }
+
+      var killerName = attacker ? attacker.name : 'Ember Storm';
+      if (attacker && attacker.id !== target.id) {
+        attacker.kills++;
+        if (attacker.isPlayer) {
+          Sound.kill();
+          world.camera.shake = 5.5;
+        }
+      }
+
+      pushKillFeed(killerName + ' KO ' + target.name, target.isPlayer ? '#ff5252' : '#fbbf24');
+
+      // Check end-of-match conditions
+      if (target.isPlayer) {
+        world.playerResult = {
+          won: false,
+          place: place,
+          kills: target.kills,
+          killerName: killerName,
+          time: world.matchTime
+        };
+        gameState = STATE.GAMEOVER;
+        Sound.lose();
+      } else if (world.aliveCount === 1 && world.fighters[0].alive) {
+        var player = world.fighters[0];
+        totalWins++;
+        storage.set('pw_wins', totalWins);
+        world.playerResult = {
+          won: true,
+          place: 1,
+          kills: player.kills,
+          killerName: '',
+          time: world.matchTime
+        };
+        gameState = STATE.GAMEOVER;
+        Sound.win();
+      }
+    }
+  }
+
+  // =========================================================================
+  // 8. AI CONTROLLER (5 Distinct Intelligence Tiers)
+  // =========================================================================
+  function updateAI(fighter, dt) {
+    var diff = DIFFICULTIES[selectedDiffIdx];
+    fighter.aiTimer -= dt;
+
+    if (fighter.aiTimer <= 0) {
+      fighter.aiTimer = diff.reactInterval * randRange(0.85, 1.15);
+
+      var distToStormCenter = dist(fighter.x, fighter.y, world.storm.x, world.storm.y);
+      var safeLimit = world.storm.radius - 26;
+
+      // 1. Storm rotation priority
+      if (distToStormCenter > safeLimit && Math.random() < diff.stormAwareness) {
+        var toCenter = Math.atan2(world.storm.y - fighter.y, world.storm.x - fighter.x);
+        fighter.aiMoveX = Math.cos(toCenter);
+        fighter.aiMoveY = Math.sin(toCenter);
+        fighter.facing = toCenter;
+        if (distToStormCenter > world.storm.radius + 10 && Math.random() < diff.dashChance) {
+          performDash(fighter);
+        }
+        return;
+      }
+
+      // 2. Scan for best combat target
+      var bestTarget = null;
+      var bestScore = Infinity;
+      for (var i = 0; i < world.fighters.length; i++) {
+        var other = world.fighters[i];
+        if (!other.alive || other.id === fighter.id) continue;
+        var d = dist(fighter.x, fighter.y, other.x, other.y);
+        if (d <= diff.aggroRange) {
+          var score = d;
+          // Hard & Legend opportunistically focus low-HP targets (third-partying)
+          if (diff.thirdParty && other.hp < 45) {
+            score -= 75;
+          }
+          if (score < bestScore) {
+            bestScore = score;
+            bestTarget = other;
+          }
+        }
+      }
+
+      fighter.aiTargetId = bestTarget ? bestTarget.id : -1;
+
+      // 3. Scan for useful pickups (Meat/Spear/Amber)
+      var bestPickup = null;
+      var bestPickupDist = 175;
+      if (Math.random() < diff.pickupInterest) {
+        for (var p = 0; p < world.pickups.length; p++) {
+          var pk = world.pickups[p];
+          if (pk.type === 'heal' && fighter.hp > 82) continue;
+          if (pk.type === 'spear' && fighter.spearTier > 1) continue;
+          var pd = dist(fighter.x, fighter.y, pk.x, pk.y);
+          if (pd < bestPickupDist) {
+            bestPickupDist = pd;
+            bestPickup = pk;
+          }
+        }
+      }
+
+      // 4. Decision tree: Retreat / Loot / Kite & Attack / Patrol
+      if (fighter.hp < 32 && bestPickup && bestPickup.type === 'heal') {
+        var angHeal = Math.atan2(bestPickup.y - fighter.y, bestPickup.x - fighter.x);
+        fighter.aiMoveX = Math.cos(angHeal);
+        fighter.aiMoveY = Math.sin(angHeal);
+        if (Math.random() < diff.dashChance) performDash(fighter);
+      } else if (bestTarget) {
+        var tDist = dist(fighter.x, fighter.y, bestTarget.x, bestTarget.y);
+        var angToTarget = Math.atan2(bestTarget.y - fighter.y, bestTarget.x - fighter.x);
+
+        // Tactical weapon switching on Normal+
+        if (diff.predictFactor >= 0.45) {
+          fighter.weapon = tDist > 125 ? 'bow' : 'spear';
+        }
+
+        var idealRange = fighter.weapon === 'bow' ? 125 : 78;
+        if (fighter.hp < 30 && diff.dashChance > 0.2) {
+          // Tactical kite away when low HP
+          fighter.aiMoveX = -Math.cos(angToTarget) + Math.cos(angToTarget + 1.57 * fighter.aiStrafeDir) * 0.5;
+          fighter.aiMoveY = -Math.sin(angToTarget) + Math.sin(angToTarget + 1.57 * fighter.aiStrafeDir) * 0.5;
+          if (Math.random() < diff.dashChance * 0.6) performDash(fighter);
+        } else if (tDist > idealRange + 22) {
+          fighter.aiMoveX = Math.cos(angToTarget);
+          fighter.aiMoveY = Math.sin(angToTarget);
+        } else if (tDist < idealRange - 25) {
+          fighter.aiMoveX = -Math.cos(angToTarget);
+          fighter.aiMoveY = -Math.sin(angToTarget);
+        } else {
+          // Strafe smoothly around target
+          var strafeAng = angToTarget + (Math.PI / 2) * fighter.aiStrafeDir;
+          fighter.aiMoveX = Math.cos(strafeAng);
+          fighter.aiMoveY = Math.sin(strafeAng);
+          if (Math.random() < 0.22) fighter.aiStrafeDir *= -1;
+        }
+
+        // Dash dodge if targeted close
+        if (tDist < 65 && Math.random() < diff.dashChance * 0.35) {
+          performDash(fighter);
+        }
+
+        performAttack(fighter);
+      } else if (bestPickup) {
+        var pAng = Math.atan2(bestPickup.y - fighter.y, bestPickup.x - fighter.x);
+        fighter.aiMoveX = Math.cos(pAng);
+        fighter.aiMoveY = Math.sin(pAng);
+        fighter.facing = pAng;
+      } else {
+        // Roam toward center-biased waypoint
+        var wanderAng = Math.atan2(world.storm.y - fighter.y, world.storm.x - fighter.x) + randRange(-1.3, 1.3);
+        fighter.aiMoveX = Math.cos(wanderAng) * 0.75;
+        fighter.aiMoveY = Math.sin(wanderAng) * 0.75;
+        fighter.facing = wanderAng;
+      }
+    }
+  }
+
+  // =========================================================================
+  // 9. PHYSICS & SIMULATION UPDATE LOOP
+  // =========================================================================
+  function resolveObstacleCollisions(ent) {
+    // Arena boundaries
+    ent.x = clamp(ent.x, 18, WORLD_SIZE - 18);
+    ent.y = clamp(ent.y, 18, WORLD_SIZE - 18);
+
+    // Circular rock/totem obstacles
+    for (var i = 0; i < world.obstacles.length; i++) {
+      var ob = world.obstacles[i];
+      var dx = ent.x - ob.x;
+      var dy = ent.y - ob.y;
+      var minDist = ent.radius + ob.radius;
+      var dSq = dx * dx + dy * dy;
+      if (dSq < minDist * minDist && dSq > 0.0001) {
+        var d = Math.sqrt(dSq);
+        var overlap = minDist - d;
+        ent.x += (dx / d) * overlap;
+        ent.y += (dy / d) * overlap;
+      }
+    }
+  }
+
+  function updatePlaying(dt) {
+    world.matchTime += dt;
+    var diff = DIFFICULTIES[selectedDiffIdx];
+
+    // Update shrinking Ember Storm ring
+    if (world.storm.shrinkTimer > 0) {
+      world.storm.shrinkTimer -= dt;
+    } else if (world.storm.radius > world.storm.minRadius) {
+      world.storm.radius = Math.max(world.storm.minRadius, world.storm.radius - 13.5 * dt);
+    }
+
+    world.storm.tickTimer += dt;
+    var applyStormTick = false;
+    if (world.storm.tickTimer >= 1.0) {
+      world.storm.tickTimer -= 1.0;
+      applyStormTick = true;
+    }
+
+    // Update all 10 fighters
+    for (var i = 0; i < world.fighters.length; i++) {
+      var f = world.fighters[i];
+      if (!f.alive) continue;
+
+      if (f.attackCd > 0) f.attackCd -= dt;
+      if (f.dashCd > 0) f.dashCd -= dt;
+      if (f.hitFlash > 0) f.hitFlash -= dt;
+      if (f.swingAnim > 0) f.swingAnim -= dt;
+      if (f.boostTimer > 0) f.boostTimer -= dt;
+
+      var moveX = 0;
+      var moveY = 0;
+
+      if (f.isPlayer) {
+        moveX = (keys.right ? 1 : 0) - (keys.left ? 1 : 0);
+        moveY = (keys.down ? 1 : 0) - (keys.up ? 1 : 0);
+        if (moveX !== 0 || moveY !== 0) {
+          var mLen = Math.sqrt(moveX * moveX + moveY * moveY);
+          moveX /= mLen;
+          moveY /= mLen;
+          f.facing = Math.atan2(moveY, moveX);
+        }
+      } else {
+        updateAI(f, dt);
+        moveX = f.aiMoveX;
+        moveY = f.aiMoveY;
+        var aLen = Math.sqrt(moveX * moveX + moveY * moveY);
+        if (aLen > 1) {
+          moveX /= aLen;
+          moveY /= aLen;
+        }
+      }
+
+      var baseSpeed = 108 * (f.isPlayer ? 1.0 : diff.speedMult) * (f.boostTimer > 0 ? 1.22 : 1.0);
+
+      if (f.dashTimer > 0) {
+        f.dashTimer -= dt;
+        f.vx = f.dashDirX * 285;
+        f.vy = f.dashDirY * 285;
+      } else {
+        // Smooth velocity damping so knockback feels snappy
+        f.vx = f.vx * Math.pow(0.001, dt) + moveX * baseSpeed * (1 - Math.pow(0.001, dt));
+        f.vy = f.vy * Math.pow(0.001, dt) + moveY * baseSpeed * (1 - Math.pow(0.001, dt));
+      }
+
+      f.x += f.vx * dt;
+      f.y += f.vy * dt;
+      resolveObstacleCollisions(f);
+
+      // Storm damage outside safe zone
+      if (applyStormTick && dist(f.x, f.y, world.storm.x, world.storm.y) > world.storm.radius) {
+        damageFighter(f, 8, null, 0, 0);
+      }
+
+      // Check pickup collection
+      for (var p = world.pickups.length - 1; p >= 0; p--) {
+        var pk = world.pickups[p];
+        if (dist(f.x, f.y, pk.x, pk.y) <= f.radius + pk.radius + 3) {
+          if (pk.type === 'heal') {
+            if (f.hp < f.maxHp) {
+              var healed = Math.min(f.maxHp - f.hp, 32);
+              f.hp += healed;
+              if (f.isPlayer) {
+                Sound.pickup();
+                addFloatText(f.x, f.y - 14, '+' + healed + ' HP', '#34d399');
+              }
+              world.pickups.splice(p, 1);
+            }
+          } else if (pk.type === 'spear') {
+            f.spearTier = 2;
+            f.weapon = 'spear';
+            if (f.isPlayer) {
+              Sound.pickup();
+              addFloatText(f.x, f.y - 14, 'HEAVY SPEAR!', '#fbbf24');
+            }
+            world.pickups.splice(p, 1);
+          } else if (pk.type === 'amber') {
+            f.boostTimer = 10.0;
+            if (f.isPlayer) {
+              Sound.pickup();
+              addFloatText(f.x, f.y - 14, 'AMBER RAGE!', '#fb923c');
+            }
+            world.pickups.splice(p, 1);
+          }
+        }
+      }
+    }
+
+    // Fighter-vs-Fighter soft separation
+    for (var a = 0; a < world.fighters.length; a++) {
+      var fa = world.fighters[a];
+      if (!fa.alive) continue;
+      for (var b = a + 1; b < world.fighters.length; b++) {
+        var fb = world.fighters[b];
+        if (!fb.alive) continue;
+        var dx = fb.x - fa.x;
+        var dy = fb.y - fa.y;
+        var dSq = dx * dx + dy * dy;
+        var minD = fa.radius + fb.radius;
+        if (dSq < minD * minD && dSq > 0.001) {
+          var d = Math.sqrt(dSq);
+          var push = (minD - d) * 0.5;
+          var nx = dx / d;
+          var ny = dy / d;
+          fa.x -= nx * push;
+          fa.y -= ny * push;
+          fb.x += nx * push;
+          fb.y += ny * push;
+        }
+      }
+    }
+
+    // Update projectiles
+    for (var pr = world.projectiles.length - 1; pr >= 0; pr--) {
+      var proj = world.projectiles[pr];
+      proj.x += proj.vx * dt;
+      proj.y += proj.vy * dt;
+      proj.life -= dt;
+
+      var hitWall = proj.x < 10 || proj.x > WORLD_SIZE - 10 || proj.y < 10 || proj.y > WORLD_SIZE - 10;
+      if (!hitWall) {
+        for (var obIdx = 0; obIdx < world.obstacles.length; obIdx++) {
+          var obs = world.obstacles[obIdx];
+          if (distSq(proj.x, proj.y, obs.x, obs.y) <= obs.radius * obs.radius) {
+            hitWall = true;
+            addParticles(proj.x, proj.y, '#94a3b8', 4, 65);
+            break;
+          }
+        }
+      }
+
+      if (hitWall || proj.life <= 0) {
+        world.projectiles.splice(pr, 1);
+        continue;
+      }
+
+      // Check hit against fighters
+      for (var fi = 0; fi < world.fighters.length; fi++) {
+        var target = world.fighters[fi];
+        if (!target.alive || target.id === proj.ownerId) continue;
+        if (distSq(proj.x, proj.y, target.x, target.y) <= (target.radius + 4) * (target.radius + 4)) {
+          var owner = world.fighters[proj.ownerId];
+          var kbMag = proj.kind === 'heavyspear' ? 165 : 115;
+          damageFighter(
+            target,
+            proj.dmg,
+            owner,
+            Math.cos(proj.angle) * kbMag,
+            Math.sin(proj.angle) * kbMag
+          );
+          world.projectiles.splice(pr, 1);
+          break;
+        }
+      }
+    }
+
+    // Update pickups bobbing & periodic respawn
+    for (var pkIdx = world.pickups.length - 1; pkIdx >= 0; pkIdx--) {
+      world.pickups[pkIdx].bob += dt * 4;
+    }
+    if (world.pickups.length < 12 && Math.random() < dt * 0.8) {
+      var pTypes = ['heal', 'heal', 'spear', 'amber'];
+      var rAng = randRange(0, Math.PI * 2);
+      var rDist = randRange(20, Math.max(40, world.storm.radius - 30));
+      spawnPickup(
+        pTypes[randInt(0, pTypes.length - 1)],
+        clamp(world.storm.x + Math.cos(rAng) * rDist, 40, WORLD_SIZE - 40),
+        clamp(world.storm.y + Math.sin(rAng) * rDist, 40, WORLD_SIZE - 40)
+      );
+    }
+
+    // Update particles & floating combat numbers
+    for (var pt = world.particles.length - 1; pt >= 0; pt--) {
+      var part = world.particles[pt];
+      part.x += part.vx * dt;
+      part.y += part.vy * dt;
+      part.life -= dt;
+      if (part.life <= 0) world.particles.splice(pt, 1);
+    }
+
+    for (var ft = world.floatTexts.length - 1; ft >= 0; ft--) {
+      var ftxt = world.floatTexts[ft];
+      ftxt.y -= 24 * dt;
+      ftxt.life -= dt;
+      if (ftxt.life <= 0) world.floatTexts.splice(ft, 1);
+    }
+
+    for (var kf = world.killFeed.length - 1; kf >= 0; kf--) {
+      world.killFeed[kf].life -= dt;
+      if (world.killFeed[kf].life <= 0) world.killFeed.splice(kf, 1);
+    }
+
+    // Smooth camera tracking on player
+    var player = world.fighters[0];
+    if (player && player.alive) {
+      var targetCamX = clamp(player.x - W / 2, 0, WORLD_SIZE - W);
+      var targetCamY = clamp(player.y - ARENA_H / 2, 0, WORLD_SIZE - ARENA_H);
+      world.camera.x += (targetCamX - world.camera.x) * Math.min(1, dt * 10);
+      world.camera.y += (targetCamY - world.camera.y) * Math.min(1, dt * 10);
+    }
+    if (world.camera.shake > 0) {
+      world.camera.shake = Math.max(0, world.camera.shake - dt * 24);
+    }
+  }
+
+  // =========================================================================
+  // 10. RENDERING PIPELINE (Crisp 240x320 High-Contrast Primal UI)
+  // =========================================================================
+  function drawSoftkeyBar(leftLabel, rightLabel) {
+    var y = H - SOFTKEY_H;
+    ctx.fillStyle = '#090c12';
+    ctx.fillRect(0, y, W, SOFTKEY_H);
+    ctx.fillStyle = '#1e293b';
+    ctx.fillRect(0, y, W, 1);
+
+    ctx.font = 'bold 10px sans-serif';
+    ctx.textBaseline = 'middle';
+
+    if (leftLabel) {
+      ctx.fillStyle = '#38bdf8';
+      ctx.textAlign = 'left';
+      ctx.fillText('* ' + leftLabel, 6, y + SOFTKEY_H / 2 + 1);
+    }
+    if (rightLabel) {
+      ctx.fillStyle = '#fb923c';
+      ctx.textAlign = 'right';
+      ctx.fillText(rightLabel + ' #', W - 6, y + SOFTKEY_H / 2 + 1);
+    }
+  }
+
+  function renderArena() {
+    var shakeX = world.camera.shake > 0 ? randRange(-world.camera.shake, world.camera.shake) : 0;
+    var shakeY = world.camera.shake > 0 ? randRange(-world.camera.shake, world.camera.shake) : 0;
+    var camX = Math.floor(world.camera.x + shakeX);
+    var camY = Math.floor(world.camera.y + shakeY);
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, 0, W, ARENA_H);
+    ctx.clip();
+
+    // Base obsidian floor
+    ctx.fillStyle = '#0f131a';
+    ctx.fillRect(0, 0, W, ARENA_H);
+
+    // Subtle volcanic stone grid (60px tiles)
+    ctx.strokeStyle = '#171e29';
+    ctx.lineWidth = 1;
+    var startGridX = -(camX % 60);
+    var startGridY = -(camY % 60);
+    ctx.beginPath();
+    for (var gx = startGridX; gx < W; gx += 60) {
+      ctx.moveTo(gx, 0);
+      ctx.lineTo(gx, ARENA_H);
+    }
+    for (var gy = startGridY; gy < ARENA_H; gy += 60) {
+      ctx.moveTo(0, gy);
+      ctx.lineTo(W, gy);
+    }
+    ctx.stroke();
+
+    // Ground stone details
+    for (var gm = 0; gm < world.groundMarks.length; gm++) {
+      var mark = world.groundMarks[gm];
+      var sx = mark.x - camX;
+      var sy = mark.y - camY;
+      if (sx < -10 || sx > W + 10 || sy < -10 || sy > ARENA_H + 10) continue;
+      ctx.fillStyle = mark.kind === 0 ? '#161d28' : '#1b2330';
+      ctx.beginPath();
+      ctx.arc(sx, sy, mark.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // World outer border wall
+    ctx.strokeStyle = '#ef4444';
+    ctx.lineWidth = 3;
+    ctx.strokeRect(-camX + 2, -camY + 2, WORLD_SIZE - 4, WORLD_SIZE - 4);
+
+    // Pickups (Meat/Berry Heal, Obsidian Spear, Amber Totem)
+    for (var p = 0; p < world.pickups.length; p++) {
+      var pk = world.pickups[p];
+      var px = pk.x - camX;
+      var py = pk.y - camY + Math.sin(pk.bob) * 2;
+      if (px < -15 || px > W + 15 || py < -15 || py > ARENA_H + 15) continue;
+
+      ctx.fillStyle = 'rgba(0,0,0,0.45)';
+      ctx.beginPath();
+      ctx.arc(px, pk.y - camY + 4, 6, 0, Math.PI * 2);
+      ctx.fill();
+
+      if (pk.type === 'heal') {
+        ctx.fillStyle = '#10b981';
+        ctx.beginPath();
+        ctx.arc(px, py, 6, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#ecfdf5';
+        ctx.fillRect(px - 1, py - 3, 2, 6);
+        ctx.fillRect(px - 3, py - 1, 6, 2);
+      } else if (pk.type === 'spear') {
+        ctx.fillStyle = '#fbbf24';
+        ctx.beginPath();
+        ctx.moveTo(px, py - 7);
+        ctx.lineTo(px + 5, py + 5);
+        ctx.lineTo(px, py + 2);
+        ctx.lineTo(px - 5, py + 5);
+        ctx.closePath();
+        ctx.fill();
+      } else {
+        // Amber Totem boost
+        ctx.fillStyle = '#f97316';
+        ctx.beginPath();
+        ctx.moveTo(px, py - 7);
+        ctx.lineTo(px + 6, py);
+        ctx.lineTo(px, py + 7);
+        ctx.lineTo(px - 6, py);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = '#fef08a';
+        ctx.fillRect(px - 1.5, py - 1.5, 3, 3);
+      }
+    }
+
+    // Obstacles (2.5D volcanic rocks & primal totems)
+    for (var o = 0; o < world.obstacles.length; o++) {
+      var ob = world.obstacles[o];
+      var ox = ob.x - camX;
+      var oy = ob.y - camY;
+      if (ox < -40 || ox > W + 40 || oy < -40 || oy > ARENA_H + 40) continue;
+
+      // Ground shadow
+      ctx.fillStyle = 'rgba(0,0,0,0.5)';
+      ctx.beginPath();
+      ctx.arc(ox + 2, oy + 4, ob.radius, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Main stone body
+      ctx.fillStyle = ob.isTotem ? '#2d2438' : '#232c3b';
+      ctx.beginPath();
+      ctx.arc(ox, oy, ob.radius, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Top highlight cap for 2.5D depth
+      ctx.fillStyle = ob.isTotem ? '#4c3563' : '#334155';
+      ctx.beginPath();
+      ctx.arc(ox - 2, oy - 3, ob.radius * 0.72, 0, Math.PI * 2);
+      ctx.fill();
+
+      if (ob.isTotem) {
+        ctx.fillStyle = '#f59e0b';
+        ctx.fillRect(ox - 4, oy - 4, 3, 3);
+        ctx.fillRect(ox + 1, oy - 4, 3, 3);
+      }
+    }
+
+    // Auto-aim lock reticle for Player
+    var player = world.fighters[0];
+    if (player && player.alive) {
+      var lockRange = player.weapon === 'spear' ? 148 : 215;
+      var locked = findAutoAimTarget(player, lockRange);
+      if (locked) {
+        var lx = locked.x - camX;
+        var ly = locked.y - camY;
+        ctx.strokeStyle = 'rgba(0, 229, 255, 0.7)';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc(lx, ly, 14, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+    }
+
+    // Fighters (AI first, Player on top)
+    for (var fi = world.fighters.length - 1; fi >= 0; fi--) {
+      var f = world.fighters[fi];
+      if (!f.alive) continue;
+      var fx = f.x - camX;
+      var fy = f.y - camY;
+      if (fx < -25 || fx > W + 25 || fy < -25 || fy > ARENA_H + 25) continue;
+
+      // Boost aura
+      if (f.boostTimer > 0) {
+        ctx.strokeStyle = 'rgba(251, 146, 60, 0.65)';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(fx, fy, f.radius + 4, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      // Shadow
+      ctx.fillStyle = 'rgba(0,0,0,0.45)';
+      ctx.beginPath();
+      ctx.arc(fx, fy + 3, f.radius, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Weapon held in hand
+      var wx = fx + Math.cos(f.facing) * 11;
+      var wy = fy + Math.sin(f.facing) * 11;
+      ctx.strokeStyle = f.weapon === 'spear' ? (f.spearTier > 1 ? '#fbbf24' : '#e2e8f0') : '#a3e635';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(fx + Math.cos(f.facing) * 5, fy + Math.sin(f.facing) * 5);
+      ctx.lineTo(wx, wy);
+      ctx.stroke();
+
+      // Fighter body
+      ctx.fillStyle = f.hitFlash > 0 ? '#ffffff' : (f.dashTimer > 0 ? '#67e8f9' : f.color);
+      ctx.beginPath();
+      ctx.arc(fx, fy, f.radius, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Crisp outline
+      ctx.strokeStyle = f.isPlayer ? '#ffffff' : '#090d16';
+      ctx.lineWidth = f.isPlayer ? 1.8 : 1.2;
+      ctx.stroke();
+
+      // Facing direction dot
+      ctx.fillStyle = '#090d16';
+      ctx.beginPath();
+      ctx.arc(fx + Math.cos(f.facing) * 5, fy + Math.sin(f.facing) * 5, 2, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Mini HP bar above AI rivals
+      if (!f.isPlayer) {
+        var bw = 20;
+        var bh = 3;
+        ctx.fillStyle = 'rgba(0,0,0,0.7)';
+        ctx.fillRect(fx - bw / 2, fy - 17, bw, bh);
+        ctx.fillStyle = f.hp > 40 ? '#ef4444' : '#fbbf24';
+        ctx.fillRect(fx - bw / 2, fy - 17, bw * (f.hp / f.maxHp), bh);
+      }
+    }
+
+    // Projectiles
+    for (var pr = 0; pr < world.projectiles.length; pr++) {
+      var proj = world.projectiles[pr];
+      var prx = proj.x - camX;
+      var pry = proj.y - camY;
+      if (prx < -20 || prx > W + 20 || pry < -20 || pry > ARENA_H + 20) continue;
+
+      ctx.strokeStyle = proj.color;
+      ctx.lineWidth = proj.kind === 'heavyspear' ? 3 : 2;
+      ctx.beginPath();
+      ctx.moveTo(prx - Math.cos(proj.angle) * 7, pry - Math.sin(proj.angle) * 7);
+      ctx.lineTo(prx + Math.cos(proj.angle) * 7, pry + Math.sin(proj.angle) * 7);
+      ctx.stroke();
+    }
+
+    // Particles
+    for (var pt = 0; pt < world.particles.length; pt++) {
+      var part = world.particles[pt];
+      ctx.fillStyle = part.color;
+      ctx.fillRect(part.x - camX, part.y - camY, part.size, part.size);
+    }
+
+    // Ember Storm Safe Zone Ring
+    var stX = world.storm.x - camX;
+    var stY = world.storm.y - camY;
+    ctx.strokeStyle = '#ff5722';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.arc(stX, stY, world.storm.radius, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Subtle ember glow ring
+    ctx.strokeStyle = 'rgba(255, 152, 0, 0.28)';
+    ctx.lineWidth = 6;
+    ctx.beginPath();
+    ctx.arc(stX, stY, world.storm.radius + 3, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Floating damage / pickup numbers
+    ctx.font = 'bold 9px sans-serif';
+    ctx.textAlign = 'center';
+    for (var ft = 0; ft < world.floatTexts.length; ft++) {
+      var ftxt = world.floatTexts[ft];
+      ctx.fillStyle = ftxt.color;
+      ctx.fillText(ftxt.text, ftxt.x - camX, ftxt.y - camY);
+    }
+
+    ctx.restore();
+  }
+
+  function renderHUD() {
+    var player = world.fighters[0];
+    var diff = DIFFICULTIES[selectedDiffIdx];
+
+    // Top bar translucent pill
+    ctx.fillStyle = 'rgba(9, 12, 18, 0.78)';
+    ctx.fillRect(0, 0, W, 24);
+
+    // Alive counter
+    ctx.font = 'bold 10px sans-serif';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#f8fafc';
+    ctx.fillText('ALIVE ' + world.aliveCount + '/' + TOTAL_FIGHTERS, 6, 12);
+
+    // Kills badge
+    ctx.fillStyle = '#fbbf24';
+    ctx.fillText('KO:' + (player ? player.kills : 0), 76, 12);
+
+    // Difficulty tag
+    ctx.fillStyle = diff.color;
+    ctx.textAlign = 'right';
+    ctx.fillText(diff.name.toUpperCase(), W - 6, 12);
+
+    // Player HP & Dash cooldown bar (bottom-left above softkey bar)
+    if (player && player.alive) {
+      var hudY = ARENA_H - 22;
+      ctx.fillStyle = 'rgba(9, 12, 18, 0.82)';
+      ctx.fillRect(5, hudY, 114, 18);
+
+      // HP Bar
+      ctx.fillStyle = '#1e293b';
+      ctx.fillRect(8, hudY + 3, 74, 6);
+      ctx.fillStyle = player.hp > 35 ? '#10b981' : '#ef4444';
+      ctx.fillRect(8, hudY + 3, 74 * (player.hp / player.maxHp), 6);
+
+      // Dash Bar
+      var dashReady = player.dashCd <= 0 ? 1 : 1 - (player.dashCd / 2.2);
+      ctx.fillStyle = '#1e293b';
+      ctx.fillRect(8, hudY + 11, 74, 4);
+      ctx.fillStyle = dashReady >= 1 ? '#00e5ff' : '#475569';
+      ctx.fillRect(8, hudY + 11, 74 * dashReady, 4);
+
+      // Weapon label
+      ctx.font = 'bold 8px sans-serif';
+      ctx.textAlign = 'right';
+      ctx.fillStyle = player.weapon === 'spear' ? '#fbbf24' : '#a3e635';
+      ctx.fillText(player.weapon === 'spear' ? (player.spearTier > 1 ? 'HV.SPR' : 'SPEAR') : 'BOW', 115, hudY + 10);
+    }
+
+    // Compact Mini-Radar (bottom-right above softkey bar)
+    var rSize = 42;
+    var rx = W - rSize - 5;
+    var ry = ARENA_H - rSize - 5;
+    ctx.fillStyle = 'rgba(9, 12, 18, 0.82)';
+    ctx.fillRect(rx, ry, rSize, rSize);
+    ctx.strokeStyle = '#334155';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(rx, ry, rSize, rSize);
+
+    // Storm ring on mini-radar
+    var scale = rSize / WORLD_SIZE;
+    ctx.strokeStyle = '#ff5722';
+    ctx.beginPath();
+    ctx.arc(
+      rx + world.storm.x * scale,
+      ry + world.storm.y * scale,
+      Math.max(2, world.storm.radius * scale),
+      0,
+      Math.PI * 2
+    );
+    ctx.stroke();
+
+    // Fighter dots on mini-radar
+    for (var i = 0; i < world.fighters.length; i++) {
+      var f = world.fighters[i];
+      if (!f.alive) continue;
+      ctx.fillStyle = f.isPlayer ? '#00e5ff' : '#ef4444';
+      ctx.fillRect(rx + f.x * scale - 1, ry + f.y * scale - 1, f.isPlayer ? 2.5 : 2, f.isPlayer ? 2.5 : 2);
+    }
+
+    // Kill feed notifications
+    ctx.font = 'bold 8px sans-serif';
+    ctx.textAlign = 'left';
+    for (var k = 0; k < world.killFeed.length; k++) {
+      var item = world.killFeed[k];
+      ctx.fillStyle = item.color;
+      ctx.fillText(item.text, 6, 33 + k * 10);
+    }
+
+    // Storm warning banner if player is outside safe zone
+    if (player && player.alive && dist(player.x, player.y, world.storm.x, world.storm.y) > world.storm.radius) {
+      ctx.fillStyle = 'rgba(239, 68, 68, 0.85)';
+      ctx.fillRect(45, 54, W - 90, 14);
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 9px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('! OUTSIDE SAFE ZONE !', W / 2, 61);
+    }
+
+    drawSoftkeyBar('DASH', player && player.weapon === 'spear' ? 'BOW / MENU' : 'SPEAR / MENU');
+  }
+
+  function renderTitleScreen() {
+    ctx.fillStyle = '#0b0f17';
+    ctx.fillRect(0, 0, W, H);
+
+    // Decorative primal ember backdrop glow
+    var grad = ctx.createRadialGradient(W / 2, 68, 8, W / 2, 68, 115);
+    grad.addColorStop(0, 'rgba(255, 87, 34, 0.25)');
+    grad.addColorStop(1, 'rgba(11, 15, 23, 0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, W, 180);
+
+    // Title Header
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#ff6d00';
+    ctx.font = 'bold 24px sans-serif';
+    ctx.fillText('PRIMAL WAR', W / 2, 34);
+
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = 'bold 9px sans-serif';
+    ctx.fillText('10-FIGHTER SOLO BATTLEGROUND', W / 2, 53);
+
+    // Wins & Audio status pill
+    ctx.fillStyle = '#151c28';
+    ctx.fillRect(24, 66, W - 48, 18);
+    ctx.font = 'bold 9px sans-serif';
+    ctx.fillStyle = '#fbbf24';
+    ctx.textAlign = 'left';
+    ctx.fillText('WINS: ' + totalWins, 32, 75);
+    ctx.fillStyle = Sound.isMuted() ? '#ef4444' : '#34d399';
+    ctx.textAlign = 'right';
+    ctx.fillText(Sound.isMuted() ? 'SFX: OFF' : 'SFX: ON', W - 32, 75);
+
+    // Difficulty Selector Box
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = 'bold 9px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('SELECT AI DIFFICULTY (2/8)', W / 2, 98);
+
+    for (var i = 0; i < DIFFICULTIES.length; i++) {
+      var d = DIFFICULTIES[i];
+      var by = 110 + i * 24;
+      var isSel = i === selectedDiffIdx;
+
+      ctx.fillStyle = isSel ? '#1e293b' : '#111622';
+      ctx.fillRect(24, by, W - 48, 20);
+
+      if (isSel) {
+        ctx.strokeStyle = d.color;
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(24, by, W - 48, 20);
+      }
+
+      ctx.font = isSel ? 'bold 11px sans-serif' : '10px sans-serif';
+      ctx.fillStyle = isSel ? d.color : '#cbd5e1';
+      ctx.textAlign = 'center';
+      ctx.fillText((isSel ? '> ' : '') + d.name.toUpperCase() + (isSel ? ' <' : ''), W / 2, by + 10);
+    }
+
+    // Start CTA & Quick T9 Legend
+    ctx.fillStyle = '#00e5ff';
+    ctx.font = 'bold 11px sans-serif';
+    ctx.fillText('PRESS [5] TO FIGHT', W / 2, 246);
+
+    ctx.fillStyle = '#64748b';
+    ctx.font = '8px sans-serif';
+    ctx.fillText('2/4/6/8: Move  5: Attack  *: Dash  #: Weapon', W / 2, 266);
+    ctx.fillText('Auto-aim locks onto nearest rival in range', W / 2, 279);
+
+    drawSoftkeyBar('SOUND', 'QUIT / RESET');
+  }
+
+  function renderPauseOverlay() {
+    ctx.fillStyle = 'rgba(7, 9, 13, 0.82)';
+    ctx.fillRect(0, 0, W, ARENA_H);
+
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#fbbf24';
+    ctx.font = 'bold 18px sans-serif';
+    ctx.fillText('PAUSED', W / 2, 92);
+
+    ctx.fillStyle = '#cbd5e1';
+    ctx.font = '10px sans-serif';
+    ctx.fillText('Mode: ' + DIFFICULTIES[selectedDiffIdx].name, W / 2, 118);
+    ctx.fillText('Alive: ' + world.aliveCount + '/' + TOTAL_FIGHTERS, W / 2, 136);
+
+    ctx.fillStyle = '#00e5ff';
+    ctx.font = 'bold 11px sans-serif';
+    ctx.fillText('[5] or [*] Resume', W / 2, 174);
+
+    ctx.fillStyle = '#fb923c';
+    ctx.fillText('[#] Exit to Title', W / 2, 198);
+
+    drawSoftkeyBar('RESUME', 'TITLE MENU');
+  }
+
+  function renderGameOverOverlay() {
+    var res = world.playerResult;
+    var diff = DIFFICULTIES[selectedDiffIdx];
+
+    ctx.fillStyle = 'rgba(7, 9, 13, 0.88)';
+    ctx.fillRect(0, 0, W, ARENA_H);
+
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    if (res.won) {
+      ctx.fillStyle = '#fbbf24';
+      ctx.font = 'bold 22px sans-serif';
+      ctx.fillText('VICTORY!', W / 2, 62);
+
+      ctx.fillStyle = '#34d399';
+      ctx.font = 'bold 11px sans-serif';
+      ctx.fillText('LAST FIGHTER STANDING (#1/10)', W / 2, 86);
+    } else {
+      ctx.fillStyle = '#ef4444';
+      ctx.font = 'bold 20px sans-serif';
+      ctx.fillText('ELIMINATED', W / 2, 62);
+
+      ctx.fillStyle = '#f8fafc';
+      ctx.font = 'bold 12px sans-serif';
+      ctx.fillText('PLACE: #' + res.place + ' / ' + TOTAL_FIGHTERS, W / 2, 86);
+
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '9px sans-serif';
+      ctx.fillText('KO by ' + res.killerName, W / 2, 104);
+    }
+
+    // Match Stats Card
+    ctx.fillStyle = '#131a26';
+    ctx.fillRect(28, 122, W - 56, 76);
+    ctx.strokeStyle = '#263244';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(28, 122, W - 56, 76);
+
+    ctx.font = 'bold 10px sans-serif';
+    ctx.fillStyle = '#cbd5e1';
+    ctx.fillText('DIFFICULTY: ' + diff.name.toUpperCase(), W / 2, 140);
+    ctx.fillText('ELIMINATIONS: ' + res.kills, W / 2, 160);
+    ctx.fillText('SURVIVED: ' + Math.floor(res.time) + 's', W / 2, 180);
+
+    ctx.fillStyle = '#00e5ff';
+    ctx.font = 'bold 11px sans-serif';
+    ctx.fillText('PRESS [5] REMATCH', W / 2, 226);
+
+    drawSoftkeyBar('REMATCH', 'MENU');
+  }
+
+  // =========================================================================
+  // 11. KEYPAD & SOFTKEY INPUT HANDLER (MocorOS / CloudMosa T9)
+  // =========================================================================
+  function isUpKey(e) {
+    return e.key === 'ArrowUp' || e.key === '2' || e.code === 'Numpad2' || e.key === 'w' || e.key === 'W';
+  }
+  function isDownKey(e) {
+    return e.key === 'ArrowDown' || e.key === '8' || e.code === 'Numpad8' || e.key === 's' || e.key === 'S';
+  }
+  function isLeftKey(e) {
+    return e.key === 'ArrowLeft' || e.key === '4' || e.code === 'Numpad4' || e.key === 'a' || e.key === 'A';
+  }
+  function isRightKey(e) {
+    return e.key === 'ArrowRight' || e.key === '6' || e.code === 'Numpad6' || e.key === 'd' || e.key === 'D';
+  }
+  function isActionKey(e) {
+    return e.key === '5' || e.code === 'Numpad5' || e.key === 'Enter' || e.key === ' ' || e.code === 'Space';
+  }
+  function isLSK(e) {
+    return e.key === '*' || e.code === 'NumpadMultiply' || e.key === 'q' || e.key === 'Q' || e.key === '[' || e.key === 'F1';
+  }
+  function isRSK(e) {
+    return e.key === '#' || e.key === 'e' || e.key === 'E' || e.key === ']' || e.key === 'Backspace' || e.key === 'F2' || e.key === 'Escape';
+  }
+
+  var rskHoldTimer = null;
+
+  window.addEventListener('keydown', function (e) {
+    // Strictly block browser scrolling / softkey default navigation
+    if (
+      isUpKey(e) || isDownKey(e) || isLeftKey(e) || isRightKey(e) ||
+      isActionKey(e) || isLSK(e) || isRSK(e) ||
+      (e.key >= '0' && e.key <= '9')
+    ) {
+      e.preventDefault();
+    }
+
+    if (e.repeat) return;
+
+    if (gameState === STATE.TITLE) {
+      if (isUpKey(e)) {
+        selectedDiffIdx = (selectedDiffIdx + DIFFICULTIES.length - 1) % DIFFICULTIES.length;
+        storage.set('pw_diff', selectedDiffIdx);
+        Sound.nav();
+      } else if (isDownKey(e)) {
+        selectedDiffIdx = (selectedDiffIdx + 1) % DIFFICULTIES.length;
+        storage.set('pw_diff', selectedDiffIdx);
+        Sound.nav();
+      } else if (isActionKey(e)) {
+        initMatch();
+        gameState = STATE.PLAYING;
+        Sound.nav();
+      } else if (isLSK(e)) {
+        Sound.toggleMute();
+      } else if (isRSK(e)) {
+        // Reset difficulty to Normal
+        selectedDiffIdx = 2;
+        storage.set('pw_diff', selectedDiffIdx);
+        Sound.nav();
+      }
+      return;
+    }
+
+    if (gameState === STATE.PLAYING) {
+      if (isUpKey(e)) keys.up = true;
+      if (isDownKey(e)) keys.down = true;
+      if (isLeftKey(e)) keys.left = true;
+      if (isRightKey(e)) keys.right = true;
+
+      var player = world.fighters[0];
+      if (isActionKey(e) && player) {
+        performAttack(player);
+      } else if (isLSK(e) && player) {
+        performDash(player);
+      } else if (isRSK(e) && player) {
+        // Quick press switches weapon; holding # opens Pause Menu
+        player.weapon = player.weapon === 'spear' ? 'bow' : 'spear';
+        Sound.nav();
+        addFloatText(player.x, player.y - 14, player.weapon === 'spear' ? 'SPEAR' : 'BOW', '#38bdf8');
+        clearTimeout(rskHoldTimer);
+        rskHoldTimer = setTimeout(function () {
+          if (gameState === STATE.PLAYING) {
+            keys.up = keys.down = keys.left = keys.right = false;
+            gameState = STATE.PAUSED;
+          }
+        }, 420);
+      }
+      return;
+    }
+
+    if (gameState === STATE.PAUSED) {
+      if (isActionKey(e) || isLSK(e)) {
+        gameState = STATE.PLAYING;
+        Sound.nav();
+      } else if (isRSK(e)) {
+        gameState = STATE.TITLE;
+        Sound.nav();
+      }
+      return;
+    }
+
+    if (gameState === STATE.GAMEOVER) {
+      if (isActionKey(e) || isLSK(e)) {
+        initMatch();
+        gameState = STATE.PLAYING;
+        Sound.nav();
+      } else if (isRSK(e)) {
+        gameState = STATE.TITLE;
+        Sound.nav();
+      }
+    }
+  }, { passive: false });
+
+  window.addEventListener('keyup', function (e) {
+    if (isUpKey(e)) keys.up = false;
+    if (isDownKey(e)) keys.down = false;
+    if (isLeftKey(e)) keys.left = false;
+    if (isRightKey(e)) keys.right = false;
+    if (isRSK(e)) clearTimeout(rskHoldTimer);
+  });
+
+  // Optional touch/click fallback on the 240x320 canvas for desktop/hybrid testing
+  canvas.addEventListener('click', function (e) {
+    var rect = canvas.getBoundingClientRect();
+    var cx = ((e.clientX - rect.left) / rect.width) * W;
+    var cy = ((e.clientY - rect.top) / rect.height) * H;
+
+    if (gameState === STATE.TITLE) {
+      if (cy >= 110 && cy <= 230) {
+        var idx = Math.floor((cy - 110) / 24);
+        if (idx >= 0 && idx < DIFFICULTIES.length) {
+          selectedDiffIdx = idx;
+          storage.set('pw_diff', selectedDiffIdx);
+          Sound.nav();
+        }
+      } else if (cy > H - SOFTKEY_H && cx < W / 2) {
+        Sound.toggleMute();
+      } else {
+        initMatch();
+        gameState = STATE.PLAYING;
+        Sound.nav();
+      }
+    } else if (gameState === STATE.PLAYING) {
+      var player = world.fighters[0];
+      if (cy > H - SOFTKEY_H) {
+        if (cx < W / 2) performDash(player);
+        else gameState = STATE.PAUSED;
+      } else if (player) {
+        performAttack(player);
+      }
+    } else if (gameState === STATE.PAUSED) {
+      if (cy > H - SOFTKEY_H && cx > W / 2) gameState = STATE.TITLE;
+      else gameState = STATE.PLAYING;
+    } else if (gameState === STATE.GAMEOVER) {
+      if (cy > H - SOFTKEY_H && cx > W / 2) gameState = STATE.TITLE;
+      else {
+        initMatch();
+        gameState = STATE.PLAYING;
+      }
+    }
+  });
+
+  // =========================================================================
+  // 12. DELTA-TIME CLAMPED MAIN LOOP
+  // =========================================================================
+  var lastTime = performance.now();
+
+  function frame(now) {
+    // Clamp dt to 50ms max to prevent tunneling on low-powered feature phones
+    var dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
+    lastTime = now;
+
+    if (gameState === STATE.TITLE) {
+      renderTitleScreen();
+    } else if (gameState === STATE.PLAYING) {
+      updatePlaying(dt);
+      renderArena();
+      renderHUD();
+    } else if (gameState === STATE.PAUSED) {
+      renderArena();
+      renderHUD();
+      renderPauseOverlay();
+    } else if (gameState === STATE.GAMEOVER) {
+      renderArena();
+      renderGameOverOverlay();
+    }
+
+    window.requestAnimationFrame(frame);
+  }
+
+  window.requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
